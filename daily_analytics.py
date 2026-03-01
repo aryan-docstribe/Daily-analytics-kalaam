@@ -13,6 +13,7 @@ Generates a comprehensive Excel report with:
 import os
 import psycopg2
 import pandas as pd
+from collections import Counter
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from openpyxl import Workbook
@@ -388,6 +389,233 @@ def fetch_opportunities_count(start_date, end_date, center_name=None):
         if conn:
             conn.close()
 
+def fetch_opportunities_detail_rows(start_date, end_date, center_name=None):
+    """Fetch detailed opportunity rows for extended Opportunities Captured sheet."""
+    conn = None
+    try:
+        conn = get_db_connection()
+
+        start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+        end_datetime = f"{(end_date + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
+
+        query = """
+        WITH base AS (
+            SELECT
+                va.visit_id,
+                va.patient_id,
+                va.agent_id,
+                va.action_type AS task_type,
+                CASE
+                    WHEN va.workflow_status = 'visited' THEN 'visited'
+                    WHEN va.workflow_status = 'booking' THEN 'booking'
+                    WHEN va.workflow_status = 'cost_help' THEN 'cost_help'
+                    WHEN va.workflow_status = 'insurance_loan_pending' THEN 'insurance_loan_pending'
+                    WHEN va.workflow_status = 'waiting_for_doctor_reports' THEN 'waiting_for_doctor_reports'
+                    WHEN va.workflow_status = 'fitness_awaited' THEN 'fitness_awaited'
+                    WHEN va.workflow_status = 'on_medications' THEN 'on_medications'
+                    WHEN va.workflow_status = 'second_opinion' THEN 'second_opinion'
+                    WHEN va.workflow_status = 'follow_up' THEN 'follow_up'
+                    WHEN va.workflow_status = 'not_interested' THEN 'not_interested'
+                    WHEN va.workflow_status = 'new'
+                         AND va.workflow_secondary_status = 'couldnt_reach'
+                         THEN 'not_connected'
+                    ELSE 'pending'
+                END AS status,
+                CASE
+                    WHEN va.workflow_status = 'visited' THEN 1
+                    WHEN va.workflow_status = 'booking' THEN 2
+                    WHEN va.workflow_status = 'cost_help' THEN 3
+                    WHEN va.workflow_status = 'insurance_loan_pending' THEN 4
+                    WHEN va.workflow_status = 'waiting_for_doctor_reports' THEN 5
+                    WHEN va.workflow_status = 'fitness_awaited' THEN 6
+                    WHEN va.workflow_status = 'on_medications' THEN 7
+                    WHEN va.workflow_status = 'second_opinion' THEN 8
+                    WHEN va.workflow_status = 'follow_up' THEN 9
+                    WHEN va.workflow_status = 'not_interested' THEN 10
+                    WHEN va.workflow_status = 'new'
+                         AND va.workflow_secondary_status = 'couldnt_reach'
+                         THEN 11
+                    ELSE 12
+                END AS priority,
+                va.created_at
+            FROM public.visits_actions va
+            INNER JOIN public.patient_visits pv
+                ON va.visit_id = pv.id
+            LEFT JOIN public.prescriptions pr
+                ON pv.prescription_id = pr.id
+            LEFT JOIN public.centers c
+                ON pr.center_id = c.id
+            WHERE va.action_type IN (
+                'ip_admission',
+                'obstetrics',
+                'radiology_test',
+                'lab_test',
+                'follow_up',
+                'referral',
+                'medication'
+            )
+            AND va.workflow_status <> 'not_advised'
+            AND pv.visit_date >= (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+            AND pv.visit_date < (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+            AND (%s IS NULL OR c.name = %s)
+        ),
+        patient_level_tasks AS (
+            SELECT DISTINCT ON (b.patient_id, b.task_type)
+                b.visit_id,
+                b.patient_id,
+                b.task_type,
+                b.agent_id,
+                b.status,
+                b.created_at
+            FROM base b
+            WHERE b.task_type IN ('ip_admission', 'obstetrics')
+            ORDER BY
+                b.patient_id,
+                b.task_type,
+                b.priority,
+                b.created_at DESC
+        ),
+        visit_level_tasks AS (
+            SELECT DISTINCT ON (b.visit_id, b.task_type)
+                b.visit_id,
+                b.patient_id,
+                b.task_type,
+                b.agent_id,
+                b.status,
+                b.created_at
+            FROM base b
+            WHERE b.task_type IN (
+                'radiology_test',
+                'lab_test',
+                'follow_up',
+                'referral',
+                'medication'
+            )
+            ORDER BY
+                b.visit_id,
+                b.task_type,
+                b.priority,
+                b.created_at DESC
+        )
+        SELECT
+            t.task_type,
+            CASE
+                WHEN t.status IN (
+                    'cost_help',
+                    'insurance_loan_pending',
+                    'waiting_for_doctor_reports',
+                    'fitness_awaited',
+                    'on_medications',
+                    'second_opinion'
+                ) THEN 'follow_up'
+                ELSE t.status
+            END AS final_status,
+            CASE
+                WHEN t.task_type = 'ip_admission'
+                THEN p.clinical_summary->'medical_tags'->>'admission_type'
+                ELSE NULL
+            END AS admission_type,
+            CASE
+                WHEN t.task_type = 'ip_admission'
+                THEN p.clinical_summary->'medical_tags'->>'admission_plan_type'
+                ELSE NULL
+            END AS admission_plan_type,
+            CASE
+                WHEN t.task_type = 'obstetrics'
+                THEN p.clinical_summary->'pregnancy_dating'->>'trimester'
+                ELSE NULL
+            END AS trimester,
+            CASE
+                WHEN t.task_type = 'obstetrics' AND
+                     ROW_NUMBER() OVER (
+                        PARTITION BY t.patient_id, t.task_type
+                        ORDER BY pv.visit_date, t.created_at
+                     ) = 1
+                THEN true
+                ELSE false
+            END AS first_visit
+        FROM (
+            SELECT * FROM patient_level_tasks
+            UNION ALL
+            SELECT * FROM visit_level_tasks
+        ) t
+        LEFT JOIN public.patient_visits pv
+               ON t.visit_id = pv.id
+        LEFT JOIN public.prescriptions pr
+               ON pv.prescription_id = pr.id
+        LEFT JOIN public.centers c
+               ON pr.center_id = c.id
+        LEFT JOIN public.patients p
+               ON t.patient_id = p.id
+        WHERE p.is_active = true
+          AND (%s IS NULL OR c.name = %s);
+        """
+
+        return pd.read_sql(
+            query,
+            conn,
+            params=(start_datetime, end_datetime, center_name, center_name, center_name, center_name),
+        )
+    finally:
+        if conn:
+            conn.close()
+
+def _normalize_trimester(value):
+    v = str(value or "").strip().lower()
+    if v in {"t1", "1", "first", "first trimester", "trimester 1"}:
+        return "T1"
+    if v in {"t2", "2", "second", "second trimester", "trimester 2"}:
+        return "T2"
+    if v in {"t3", "3", "third", "third trimester", "trimester 3"}:
+        return "T3"
+    return "Others"
+
+def _normalize_admission_bucket(admission_type, admission_plan_type):
+    text = f"{str(admission_type or '').lower()} {str(admission_plan_type or '').lower()}"
+    if "medical" in text:
+        return "Medical Management"
+    return "Others"
+
+def _pct_int(numerator, denominator):
+    if not denominator:
+        return 0
+    return int(((numerator / denominator) * 100) + 0.5)
+
+def _normalize_call_status(value):
+    v = str(value or "").strip().lower()
+    if v in {"connected", "connect", "connectec"}:
+        return "connected"
+    return v
+
+def _normalize_call_reason(value):
+    v = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    mapping = {
+        "followup": "follow_up",
+        "follow_up_call": "follow_up",
+        "notinterested": "not_interested",
+    }
+    return mapping.get(v, v)
+
+def _resolve_engagement_bucket(call_reason, workflow_status, workflow_secondary_status):
+    # Resolve to a single business bucket used in connected breakup.
+    reason = _normalize_call_reason(call_reason)
+    status = _normalize_call_reason(workflow_status)
+    secondary = _normalize_call_reason(workflow_secondary_status)
+    allowed = {"visited", "booking", "follow_up", "not_interested"}
+
+    if reason in allowed:
+        return reason
+    if status in allowed:
+        return status
+    if secondary == "not_interested":
+        return "not_interested"
+    # Connected calls with non-final reasons are operationally follow-up.
+    return "follow_up"
+
 def fetch_patient_engagement_data(start_date, end_date, center_name=None):
     """Fetch patient engagement metrics"""
     conn = None
@@ -481,6 +709,17 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None):
 
 def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
     """Calculate patient engagement metrics"""
+    df = df.copy()
+    df['call_status_norm'] = df['call_status'].apply(_normalize_call_status)
+    df['call_reason_norm'] = df['call_reason'].apply(_normalize_call_reason)
+    df['resolved_bucket'] = df.apply(
+        lambda r: _resolve_engagement_bucket(
+            r.get('call_reason'),
+            r.get('workflow_status'),
+            r.get('workflow_secondary_status')
+        ),
+        axis=1
+    )
 
     # Action types to analyze (all actionables present in patient engagement data)
     preferred_order = ['ip_admission', 'vaccination', 'radiology_test', 'lab_test', 'follow_up', 'obstetrics']
@@ -512,12 +751,11 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
     
     # 3. Total Patient Educated (Connected)
     # Latest call of a patient in date window decides connected vs not-connected bucket.
-    latest_patient_df = (
-        df.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
-          .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
+    patient_day_connected = (
+        df[df['call_status_norm'] == 'connected'][['patient_id', 'call_date']]
+          .drop_duplicates()
     )
-    connected_df = latest_patient_df[latest_patient_df['call_status'] == 'connected']
-    total_connected = connected_df['patient_id'].nunique()
+    total_connected = patient_day_connected['patient_id'].nunique()
     metrics['Total Patient Educated (Connected)'] = total_connected
     
     # 4. Not Connected
@@ -539,31 +777,31 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
         action_df = df[df['action_type'] == action_key].copy()
         # Priority resolve: visited > booking > follow_up > not_interested > others
         priority_map = {'visited': 1, 'booking': 2, 'follow_up': 3, 'not_interested': 4}
-        action_df['priority'] = action_df['call_reason'].map(priority_map).fillna(99)
+        action_df['priority'] = action_df['resolved_bucket'].map(priority_map).fillna(99)
         priority_df = (
             action_df.sort_values(['patient_id', 'call_date', 'priority', 'call_history_id'], ascending=[True, True, True, False])
                      .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
         )
-        latest_action_df = (
-            action_df.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
-                     .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
+        latest_connected_action_df = (
+            action_df[action_df['call_status_norm'] == 'connected']
+                .sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
+                .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
         )
         
         # Unique patients outreached
         unique_outreach = priority_df['patient_id'].nunique()
         
         # Connected patients
-        action_connected_df = latest_action_df[latest_action_df['call_status'] == 'connected']
-        unique_connected = action_connected_df['patient_id'].nunique()
+        unique_connected = latest_connected_action_df['patient_id'].nunique()
         
         # Not connected
         unique_not_connected = unique_outreach - unique_connected
         
         # Connected opportunities breakdown
-        completed = priority_df[priority_df['call_reason'] == 'visited']['patient_id'].nunique()
-        bookings = priority_df[priority_df['call_reason'] == 'booking']['patient_id'].nunique()
-        follow_up = priority_df[priority_df['call_reason'] == 'follow_up']['patient_id'].nunique()
-        not_interested = priority_df[priority_df['call_reason'] == 'not_interested']['patient_id'].nunique()
+        completed = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'visited']['patient_id'].nunique()
+        bookings = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'booking']['patient_id'].nunique()
+        follow_up = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'follow_up']['patient_id'].nunique()
+        not_interested = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'not_interested']['patient_id'].nunique()
         
         # Care Impact Rate
         care_impact_rate = ((completed + bookings) / unique_connected * 100) if unique_connected > 0 else 0
@@ -794,16 +1032,140 @@ def create_opportunities_sheet(wb, df, end_date, total_prescriptions):
     
     print("Sheet 2: Opportunities Captured created")
 
-def create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, not_connected_pct, end_date, action_names):
+def create_opportunities_captured_detail_sheet(wb, detail_df, end_date, total_prescriptions):
+    """Create extra detailed Opportunities Captured sheet."""
+    ws = wb.create_sheet("Opportunities Captured Detail")
+
+    ws.merge_cells("A1:E1")
+    ws["A1"] = f"Opportunities Captured - {end_date.strftime('%d %b')}"
+    apply_cell_style(ws["A1"], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+
+    ws.merge_cells("A2:B2")
+    ws["A2"] = "Total Prescriptions"
+    ws.merge_cells("C2:E2")
+    ws["C2"] = int(total_prescriptions)
+    for c in ["A2", "B2", "C2", "D2", "E2"]:
+        apply_cell_style(ws[c], bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+
+    headers = ["Actionables", "First Visit", "Multiple Visits", "Total", "Distribution"]
+    for idx, header in enumerate(headers, start=1):
+        cell = ws.cell(row=3, column=idx, value=header)
+        apply_cell_style(cell, bg_color=COLORS['light_blue'], bold=True, align_h='center')
+
+    row = 4
+    task_counts = Counter(detail_df['task_type']) if not detail_df.empty else Counter()
+
+    # Obstetrics block
+    obst_df = detail_df[detail_df['task_type'] == 'obstetrics'].copy() if not detail_df.empty else pd.DataFrame()
+    obst_total = len(obst_df)
+    if obst_total:
+        ws.merge_cells(start_row=row, start_column=1, end_row=row + 4, end_column=1)
+        ws.cell(row=row, column=1, value="Obstetrics")
+        apply_cell_style(ws.cell(row=row, column=1), bg_color=COLORS['gray'], bold=True, align_h='center')
+
+        trim_order = ["T1", "T2", "T3", "Others"]
+        for i, trimester in enumerate(trim_order):
+            r = row + i
+            tdf = obst_df[obst_df['trimester'].apply(_normalize_trimester) == trimester]
+            first_count = int((tdf['first_visit'] == True).sum())
+            multiple_count = int((tdf['first_visit'] != True).sum())
+            total_count = first_count + multiple_count
+            ws.cell(row=r, column=2, value=trimester)
+            ws.cell(row=r, column=3, value=first_count if first_count else "")
+            ws.cell(row=r, column=4, value=multiple_count if multiple_count else "")
+            ws.cell(row=r, column=5, value=f"{total_count} ({_pct_int(total_count, obst_total)}%)" if total_count else "0 (0%)")
+            for col in range(2, 6):
+                apply_cell_style(ws.cell(row=r, column=col), bg_color=COLORS['gray'], align_h='center')
+
+        total_row = row + 4
+        obst_first_total = int((obst_df['first_visit'] == True).sum())
+        obst_multiple_total = int((obst_df['first_visit'] != True).sum())
+        ws.cell(row=total_row, column=2, value="Total")
+        ws.cell(row=total_row, column=3, value=obst_first_total if obst_first_total else "")
+        ws.cell(row=total_row, column=4, value=obst_multiple_total if obst_multiple_total else "")
+        ws.cell(row=total_row, column=5, value=f"{_pct_int(obst_total, total_prescriptions)}%")
+        for col in range(2, 6):
+            apply_cell_style(ws.cell(row=total_row, column=col), bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+        apply_cell_style(ws.cell(row=row, column=1), bg_color=COLORS['gray'], bold=True, align_h='center')
+        row = total_row + 1
+
+    # IP Admissions block
+    ip_df = detail_df[detail_df['task_type'] == 'ip_admission'].copy() if not detail_df.empty else pd.DataFrame()
+    ip_total = len(ip_df)
+    if ip_total:
+        ws.merge_cells(start_row=row, start_column=1, end_row=row + 2, end_column=1)
+        ws.cell(row=row, column=1, value="IP Admissions")
+        apply_cell_style(ws.cell(row=row, column=1), bg_color=COLORS['gray'], bold=True, align_h='center')
+
+        for i, bucket in enumerate(["Medical Management", "Others"]):
+            r = row + i
+            bcount = int(
+                ip_df.apply(
+                    lambda x: _normalize_admission_bucket(x['admission_type'], x['admission_plan_type']),
+                    axis=1
+                ).eq(bucket).sum()
+            )
+            ws.cell(row=r, column=2, value=bucket)
+            ws.cell(row=r, column=3, value="")
+            ws.cell(row=r, column=4, value="")
+            ws.cell(row=r, column=5, value=f"{bcount} ({_pct_int(bcount, ip_total)}%)" if bcount else "0 (0%)")
+            for col in range(2, 6):
+                apply_cell_style(ws.cell(row=r, column=col), bg_color=COLORS['gray'], align_h='center')
+
+        total_row = row + 2
+        ws.cell(row=total_row, column=2, value="Total")
+        ws.cell(row=total_row, column=3, value="")
+        ws.cell(row=total_row, column=4, value="")
+        ws.cell(row=total_row, column=5, value=f"{_pct_int(ip_total, total_prescriptions)}%")
+        for col in range(2, 6):
+            apply_cell_style(ws.cell(row=total_row, column=col), bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+        apply_cell_style(ws.cell(row=row, column=1), bg_color=COLORS['gray'], bold=True, align_h='center')
+        row = total_row + 1
+
+    # Remaining actionables
+    remaining = [
+        ('Procedure', task_counts.get('procedure', 0)),
+        ('Vaccination', task_counts.get('vaccination', 0)),
+        ('Follow Up', task_counts.get('follow_up', 0)),
+        ('Radiology', task_counts.get('radiology_test', 0)),
+        ('Lab Tests', task_counts.get('lab_test', 0)),
+        ('Referral', task_counts.get('referral', 0)),
+        ('Medications', task_counts.get('medication', 0)),
+    ]
+    for label, count in remaining:
+        ws.cell(row=row, column=1, value=label)
+        ws.cell(row=row, column=2, value="")
+        ws.cell(row=row, column=3, value="")
+        ws.cell(row=row, column=4, value=count if count else "")
+        ws.cell(row=row, column=5, value=f"{_pct_int(count, total_prescriptions)}%")
+        for col in range(1, 6):
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=COLORS['gray'], align_h='center')
+        row += 1
+
+    widths = {"A": 28, "B": 20, "C": 18, "D": 16, "E": 14}
+    for col, width in widths.items():
+        ws.column_dimensions[col].width = width
+
+def create_patient_engagement_sheet(
+    wb,
+    metrics,
+    action_metrics,
+    connected_pct,
+    not_connected_pct,
+    end_date,
+    action_names,
+    sheet_name="Patient Engagement",
+    title_prefix="Patient Engagement Performance"
+):
     """Create Sheet 3: Patient Engagement Performance with all actionables as columns"""
     
-    ws = wb.create_sheet("Patient Engagement")
+    ws = wb.create_sheet(sheet_name)
     
     # Row 1: Title with date
     total_columns = 2 + max(len(action_names), 1)
     last_col_letter = get_column_letter(total_columns)
     ws.merge_cells(f'A1:{last_col_letter}1')
-    ws['A1'] = f"Patient Engagement Performance ({end_date.strftime('%dth %b')})"
+    ws['A1'] = f"{title_prefix} ({end_date.strftime('%dth %b')})"
     apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], 
                     bold=True, align_h='center', align_v='center')
     ws.row_dimensions[1].height = 25
@@ -1035,14 +1397,23 @@ def prepare_agent_summary(engagement_df):
 
     df = engagement_df.copy()
     df['agent'] = df['agent_first_name'].fillna('Unknown')
+    df['call_status_norm'] = df['call_status'].apply(_normalize_call_status)
     latest = (
         df.sort_values(['agent', 'patient_id', 'call_date', 'call_history_id'], ascending=[True, True, True, False])
           .drop_duplicates(subset=['agent', 'patient_id', 'call_date'], keep='first')
     )
+    connected_by_day = (
+        df[df['call_status_norm'] == 'connected'][['agent', 'patient_id', 'call_date']]
+          .drop_duplicates()
+    )
+    connected_by_agent = (
+        connected_by_day.groupby('agent')['patient_id'].nunique().reset_index(name='connected')
+    )
     summary = latest.groupby('agent').agg(
-        outreach=('patient_id', 'nunique'),
-        connected=('call_status', lambda s: (s == 'connected').sum())
+        outreach=('patient_id', 'nunique')
     ).reset_index()
+    summary = summary.merge(connected_by_agent, on='agent', how='left')
+    summary['connected'] = summary['connected'].fillna(0).astype(int)
     summary['not_connected'] = summary['outreach'] - summary['connected']
     return summary.sort_values('outreach', ascending=False)
 
@@ -1063,9 +1434,19 @@ def _build_agent_wise_metrics(engagement_df):
 
     df = engagement_df.copy()
     df['agent'] = df['agent_first_name'].fillna('Unknown')
+    df['call_status_norm'] = df['call_status'].apply(_normalize_call_status)
+    df['call_reason_norm'] = df['call_reason'].apply(_normalize_call_reason)
+    df['resolved_bucket'] = df.apply(
+        lambda r: _resolve_engagement_bucket(
+            r.get('call_reason'),
+            r.get('workflow_status'),
+            r.get('workflow_secondary_status')
+        ),
+        axis=1
+    )
     df = df[df['action_type'].isin(action_key_to_name.keys())].copy()
     df['action_name'] = df['action_type'].map(action_key_to_name)
-    df['priority'] = df['call_reason'].map(priority_map).fillna(99)
+    df['priority'] = df['resolved_bucket'].map(priority_map).fillna(99)
 
     metrics_by_agent = {}
     for agent in sorted(df['agent'].dropna().unique().tolist()):
@@ -1077,8 +1458,12 @@ def _build_agent_wise_metrics(engagement_df):
             agent_df.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
                     .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
         )
+        connected_agent = (
+            agent_df[agent_df['call_status_norm'] == 'connected'][['patient_id', 'call_date']]
+                .drop_duplicates()
+        )
         outreach = latest_agent['patient_id'].nunique()
-        connected = latest_agent[latest_agent['call_status'] == 'connected']['patient_id'].nunique()
+        connected = connected_agent['patient_id'].nunique()
         not_connected = max(0, outreach - connected)
         connected_pct = _safe_pct(connected, outreach)
         not_connected_pct = _safe_pct(not_connected, outreach)
@@ -1099,18 +1484,19 @@ def _build_agent_wise_metrics(engagement_df):
                 action_df.sort_values(['patient_id', 'call_date', 'priority', 'call_history_id'], ascending=[True, True, True, False])
                          .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
             )
-            latest_action_df = (
-                action_df.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
-                         .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
+            latest_connected_action_df = (
+                action_df[action_df['call_status_norm'] == 'connected']
+                    .sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
+                    .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
             )
 
             a_outreach = priority_df['patient_id'].nunique()
-            a_connected = latest_action_df[latest_action_df['call_status'] == 'connected']['patient_id'].nunique()
+            a_connected = latest_connected_action_df['patient_id'].nunique()
             a_not_connected = max(0, a_outreach - a_connected)
-            completed = priority_df[priority_df['call_reason'] == 'visited']['patient_id'].nunique()
-            bookings = priority_df[priority_df['call_reason'] == 'booking']['patient_id'].nunique()
-            follow_up = priority_df[priority_df['call_reason'] == 'follow_up']['patient_id'].nunique()
-            not_interested = priority_df[priority_df['call_reason'] == 'not_interested']['patient_id'].nunique()
+            completed = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'visited']['patient_id'].nunique()
+            bookings = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'booking']['patient_id'].nunique()
+            follow_up = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'follow_up']['patient_id'].nunique()
+            not_interested = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'not_interested']['patient_id'].nunique()
             care_impact_rate = _safe_pct(completed + bookings, a_connected)
 
             action_metrics[action_name] = {
@@ -1356,6 +1742,7 @@ def main():
         # 2. Fetch Opportunities Count
         print("\n2. Fetching opportunities data...")
         opportunities_df = fetch_opportunities_count(start_date, end_date, center_name)
+        opportunities_detail_df = fetch_opportunities_detail_rows(start_date, end_date, center_name)
         total_prescriptions = fetch_total_prescription_count(start_date, end_date, center_name)
         department_df = fetch_department_wise_uploads(start_date, end_date, center_name)
         uploader_df = fetch_agent_wise_uploads(start_date, end_date, center_name)
@@ -1393,7 +1780,19 @@ def main():
             total_prescriptions
         )
         create_opportunities_sheet(wb, opportunities_df, end_date, total_prescriptions)
+        create_opportunities_captured_detail_sheet(wb, opportunities_detail_df, end_date, total_prescriptions)
         create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, not_connected_pct, end_date, action_names)
+        create_patient_engagement_sheet(
+            wb,
+            metrics,
+            action_metrics,
+            connected_pct,
+            not_connected_pct,
+            end_date,
+            ['Admission', 'Radiology', 'Follow Up'],
+            sheet_name="Patient Engagement ARF",
+            title_prefix="Patient Engagement Performance"
+        )
         create_agent_performance_sheet(wb, engagement_df, start_date, end_date)
         create_generic_distribution_sheet(
             wb,
