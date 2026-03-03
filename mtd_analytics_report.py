@@ -377,6 +377,66 @@ def fetch_patient_engagement_data(start_date, end_date):
         if conn:
             conn.close()
 
+def fetch_weekly_prescription_upload_data(start_date, end_date):
+    """Fetch weekly prescription upload data using IST date boundaries."""
+    conn = None
+    try:
+        conn = get_db_connection()
+
+        query = """
+            SELECT
+                p.id AS prescription_id,
+                pv.id AS visit_id,
+                pv.patient_id AS visit_patient_id,
+                p.center_id,
+                c.name AS center_name,
+                c.hospital_id,
+                h.name AS hospital_name,
+                p.uploaded_by,
+                u.first_name AS uploader_name,
+                p.status,
+                p.form_data->>'workflow_code' AS workflow_code,
+                CASE
+                    WHEN p.form_data->>'workflow_code' = 'upload_prescription_workflow'
+                        THEN 'Other OPD'
+                    WHEN p.form_data->>'workflow_code' = 'upload_gynae_obs_workflow'
+                        THEN 'Gynaecology OPD'
+                    ELSE 'Unknown'
+                END AS workflow_name,
+                pv.department,
+                (p.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata') AS created_at_ist,
+                p.created_at AS created_at_utc
+            FROM public.prescriptions p
+            LEFT JOIN public.patient_visits pv
+                ON p.id = pv.prescription_id
+            LEFT JOIN public.users u
+                ON p.uploaded_by = u.id
+            LEFT JOIN public.centers c
+                ON p.center_id = c.id
+            LEFT JOIN public.hospitals h
+                ON c.hospital_id = h.id
+            WHERE p.created_at >= (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+            AND p.created_at < (
+                TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+            )
+            ORDER BY p.created_at ASC;
+        """
+
+        start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+        end_exclusive = end_date + timedelta(days=1)
+        end_datetime = f"{end_exclusive.strftime('%Y-%m-%d')} 00:00:00"
+
+        df = pd.read_sql(query, conn, params=(start_datetime, end_datetime))
+        return df
+    except Exception as e:
+        print(f"Error fetching weekly prescription upload data: {e}")
+        raise
+    finally:
+        if conn:
+            conn.close()
+
 def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
     """Calculate patient engagement metrics"""
     
@@ -887,6 +947,109 @@ def create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, 
     
     print("✅ Sheet 3: Patient Engagement created")
 
+def create_weekly_prescription_upload_sheet(wb, df, start_date, end_date):
+    """Create Sheet 4: Weekly prescription upload summary and raw records."""
+    ws = wb.create_sheet("Weekly Rx Upload")
+
+    ws.merge_cells('A1:D1')
+    ws['A1'] = f"Weekly Prescription Upload Trend ({start_date.strftime('%d %b')} - {end_date.strftime('%d %b')})"
+    apply_cell_style(
+        ws['A1'],
+        bg_color=COLORS['dark_blue'],
+        font_color=COLORS['white'],
+        bold=True,
+        align_h='center'
+    )
+    ws.row_dimensions[1].height = 25
+
+    ws['A3'] = 'Week Range'
+    ws['B3'] = 'Total Uploads'
+    ws['C3'] = 'Avg Upload/Day'
+    ws['D3'] = 'Distinct Uploaders'
+    for col in ['A3', 'B3', 'C3', 'D3']:
+        apply_cell_style(ws[col], bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+
+    if not df.empty:
+        # Normalize to tz-naive before arithmetic to avoid tz-aware vs tz-naive errors.
+        created_at_ist = pd.to_datetime(df['created_at_ist']).dt.tz_localize(None)
+        start_ts = pd.Timestamp(start_date)
+        week_index = ((created_at_ist.dt.floor('D') - start_ts).dt.days // 7).clip(lower=0)
+        week_start = start_ts + pd.to_timedelta(week_index * 7, unit='D')
+        week_end = week_start + pd.to_timedelta(6, unit='D')
+
+        summary_df = pd.DataFrame({
+            'week_start': week_start,
+            'week_end': week_end,
+            'uploader_name': df['uploader_name']
+        })
+        summary = summary_df.groupby(['week_start', 'week_end'], as_index=False).agg(
+            total_uploads=('uploader_name', 'size'),
+            distinct_uploaders=('uploader_name', pd.Series.nunique)
+        )
+        summary['avg_upload_per_day'] = (summary['total_uploads'] / 7).round(2)
+        summary = summary.sort_values(['week_start', 'week_end']).reset_index(drop=True)
+    else:
+        summary = pd.DataFrame(columns=[
+            'week_start', 'week_end', 'total_uploads', 'avg_upload_per_day', 'distinct_uploaders'
+        ])
+
+    row = 4
+    for _, r in summary.iterrows():
+        ws[f'A{row}'] = f"{r['week_start'].strftime('%d %b')} - {r['week_end'].strftime('%d %b')}"
+        ws[f'B{row}'] = int(r['total_uploads'])
+        ws[f'C{row}'] = float(r['avg_upload_per_day'])
+        ws[f'D{row}'] = int(r['distinct_uploaders']) if pd.notna(r['distinct_uploaders']) else 0
+        apply_cell_style(ws[f'A{row}'], align_h='center')
+        apply_cell_style(ws[f'B{row}'], align_h='center')
+        apply_cell_style(ws[f'C{row}'], align_h='center')
+        apply_cell_style(ws[f'D{row}'], align_h='center')
+        row += 1
+
+    if not summary.empty:
+        chart = BarChart()
+        chart.type = "col"
+        chart.style = 10
+        chart.title = "Week on Week Avg Prescription Upload/Day"
+        chart.y_axis.title = "Avg Upload/Day"
+        chart.x_axis.title = "Week"
+        chart.height = 8
+        chart.width = 18
+        data = Reference(ws, min_col=3, min_row=3, max_row=row - 1, max_col=3)
+        cats = Reference(ws, min_col=1, min_row=4, max_row=row - 1)
+        chart.add_data(data, titles_from_data=True)
+        chart.set_categories(cats)
+        ws.add_chart(chart, "F3")
+
+    ws.column_dimensions['A'].width = 24
+    ws.column_dimensions['B'].width = 14
+    ws.column_dimensions['C'].width = 16
+    ws.column_dimensions['D'].width = 18
+
+    details_start_row = max(row + 2, 8)
+    detail_headers = [
+        'prescription_id', 'visit_id', 'visit_patient_id', 'center_id', 'center_name',
+        'hospital_id', 'hospital_name', 'uploaded_by', 'uploader_name', 'status',
+        'workflow_code', 'workflow_name', 'department', 'created_at_ist', 'created_at_utc'
+    ]
+    for idx, header in enumerate(detail_headers, start=1):
+        cell = ws.cell(row=details_start_row, column=idx, value=header)
+        apply_cell_style(cell, bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+        ws.column_dimensions[get_column_letter(idx)].width = max(
+            ws.column_dimensions[get_column_letter(idx)].width, 16
+        )
+
+    current_row = details_start_row + 1
+    for _, r in df.iterrows():
+        for idx, col_name in enumerate(detail_headers, start=1):
+            val = r.get(col_name)
+            if pd.isna(val):
+                val = ""
+            ws.cell(row=current_row, column=idx, value=val)
+            apply_cell_style(ws.cell(row=current_row, column=idx), align_h='center')
+        current_row += 1
+
+    print("✅ Sheet 4: Weekly Prescription Upload created")
+
 # ============================================================================
 # MAIN FUNCTION
 # ============================================================================
@@ -921,6 +1084,11 @@ def main():
         print("\n3️⃣  Fetching patient engagement data...")
         engagement_df, pending_df = fetch_patient_engagement_data(start_date, end_date)
         print(f"   ✅ Found {len(engagement_df)} engagement records")
+
+        # 4. Fetch Weekly Prescription Upload Data
+        print("\n4️⃣  Fetching weekly prescription upload data...")
+        weekly_prescription_df = fetch_weekly_prescription_upload_data(start_date, end_date)
+        print(f"   ✅ Found {len(weekly_prescription_df)} weekly prescription upload records")
         
         # Calculate patient engagement metrics
         print("\n🔄 Calculating patient engagement metrics...")
@@ -941,6 +1109,7 @@ def main():
         create_prescription_trend_sheet(wb, prescription_df, mtd_start_date, end_date)
         create_opportunities_sheet(wb, opportunities_df, end_date, total_prescriptions)
         create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, not_connected_pct, end_date)
+        create_weekly_prescription_upload_sheet(wb, weekly_prescription_df, start_date, end_date)
         
         # Save workbook with retry logic
         filename = f"MTD_Analytics_Report_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}.xlsx"

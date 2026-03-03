@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.chart import BarChart, Reference
+from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.utils import get_column_letter
 
 # Load environment variables
@@ -172,18 +172,24 @@ def fetch_department_wise_uploads(start_date, end_date, center_name=None):
     conn = None
     try:
         conn = get_db_connection()
+        start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+        end_datetime = f"{(end_date + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
         query = """
             WITH base AS (
                 SELECT
                     p.id,
-                    COALESCE(NULLIF(TRIM(LOWER(pv.department)), ''), 'others') AS department
+                    NULLIF(TRIM(pv.department), '') AS department
                 FROM public.prescriptions p
                 LEFT JOIN public.patient_visits pv
                     ON pv.prescription_id = p.id
                 LEFT JOIN public.centers c
                     ON c.id = p.center_id
-                WHERE DATE(p.created_at) >= %s
-                  AND DATE(p.created_at) <= %s
+                WHERE p.created_at >= (
+                    TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+                )
+                  AND p.created_at < (
+                    TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+                )
                   AND (%s IS NULL OR c.name = %s)
             )
             SELECT
@@ -191,9 +197,9 @@ def fetch_department_wise_uploads(start_date, end_date, center_name=None):
                 COUNT(DISTINCT id) AS prescriptions_count
             FROM base
             GROUP BY department
-            ORDER BY COUNT(DISTINCT id) DESC, department;
+            ORDER BY COUNT(DISTINCT id) DESC, department NULLS LAST;
         """
-        return pd.read_sql(query, conn, params=(start_date, end_date, center_name, center_name))
+        return pd.read_sql(query, conn, params=(start_datetime, end_datetime, center_name, center_name))
     finally:
         if conn:
             conn.close()
@@ -350,7 +356,7 @@ def fetch_opportunities_count(start_date, end_date, center_name=None):
                 b.created_at DESC
         ),
         
-        -- Combined tasks with is_active filter AFTER distinct
+        -- Combined tasks after distinct (includes active + inactive patients)
         all_tasks_with_patient AS (
             SELECT
                 t.visit_id,
@@ -367,7 +373,6 @@ def fetch_opportunities_count(start_date, end_date, center_name=None):
             ) t
             LEFT JOIN public.patients p
                    ON t.patient_id = p.id
-            WHERE p.is_active = true
         )
         
         -- Count distinct task_types
@@ -503,6 +508,7 @@ def fetch_opportunities_detail_rows(start_date, end_date, center_name=None):
         )
         SELECT
             t.task_type,
+            t.status,
             CASE
                 WHEN t.status IN (
                     'cost_help',
@@ -560,6 +566,96 @@ def fetch_opportunities_detail_rows(start_date, end_date, center_name=None):
             conn,
             params=(start_datetime, end_datetime, center_name, center_name, center_name, center_name),
         )
+    finally:
+        if conn:
+            conn.close()
+
+def fetch_daily_ipd_advised_counts(start_date, end_date, center_name=None):
+    """Fetch day-wise OPD count and IPD advised count for the selected range."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        query = """
+            WITH opd_base AS (
+                SELECT
+                    pv.id AS visit_id,
+                    (pv.visit_date AT TIME ZONE 'Asia/Kolkata')::date AS visit_date_ist
+                FROM public.patient_visits pv
+                LEFT JOIN public.prescriptions p
+                    ON p.id = pv.prescription_id
+                LEFT JOIN public.centers c
+                    ON c.id = p.center_id
+                WHERE (pv.visit_date AT TIME ZONE 'Asia/Kolkata')::date >= %s
+                  AND (pv.visit_date AT TIME ZONE 'Asia/Kolkata')::date <= %s
+                  AND (%s IS NULL OR c.name = %s)
+            ),
+            ipd_advised AS (
+                SELECT DISTINCT
+                    va.visit_id
+                FROM public.visits_actions va
+                WHERE va.action_type = 'ip_admission'
+                  AND va.workflow_status <> 'not_advised'
+            )
+            SELECT
+                ob.visit_date_ist,
+                COUNT(DISTINCT ob.visit_id) AS opd_count,
+                COUNT(DISTINCT CASE WHEN ia.visit_id IS NOT NULL THEN ob.visit_id END) AS ipd_advised_count
+            FROM opd_base ob
+            LEFT JOIN ipd_advised ia
+                ON ia.visit_id = ob.visit_id
+            GROUP BY ob.visit_date_ist
+            ORDER BY ob.visit_date_ist ASC;
+        """
+        return pd.read_sql(query, conn, params=(start_date, end_date, center_name, center_name))
+    finally:
+        if conn:
+            conn.close()
+
+def fetch_department_ipd_advised_counts(start_date, end_date, center_name=None):
+    """Fetch department-wise OPD count and IPD advised count using IST->UTC window."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+        end_datetime = f"{(end_date + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
+        query = """
+            WITH base AS (
+                SELECT
+                    p.id AS prescription_id,
+                    COALESCE(NULLIF(TRIM(pv.department), ''), '(Blank)') AS department
+                FROM public.prescriptions p
+                LEFT JOIN public.patient_visits pv
+                    ON p.id = pv.prescription_id
+                LEFT JOIN public.centers c
+                    ON c.id = p.center_id
+                WHERE p.created_at >= (
+                    TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+                )
+                  AND p.created_at < (
+                    TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+                )
+                  AND (%s IS NULL OR c.name = %s)
+            ),
+            ipd_advised AS (
+                SELECT DISTINCT
+                    va.visit_id
+                FROM public.visits_actions va
+                WHERE va.action_type = 'ip_admission'
+                  AND va.workflow_status <> 'not_advised'
+            )
+            SELECT
+                b.department,
+                COUNT(DISTINCT b.prescription_id) AS opd_count,
+                COUNT(DISTINCT CASE WHEN ia.visit_id IS NOT NULL THEN b.prescription_id END) AS ipd_advised_count
+            FROM base b
+            LEFT JOIN public.patient_visits pv
+                ON pv.prescription_id = b.prescription_id
+            LEFT JOIN ipd_advised ia
+                ON ia.visit_id = pv.id
+            GROUP BY b.department
+            ORDER BY opd_count DESC, b.department;
+        """
+        return pd.read_sql(query, conn, params=(start_datetime, end_datetime, center_name, center_name))
     finally:
         if conn:
             conn.close()
@@ -1357,6 +1453,105 @@ def create_patient_engagement_sheet(
     
     print("Sheet 3: Patient Engagement created")
 
+def create_ipd_admission_impact_sheet(wb, detail_df, start_date, end_date):
+    """Create IP Admission impact/performance summary sheet."""
+    ws = wb.create_sheet("Admission Impact P1")
+
+    ws.merge_cells("A1:D1")
+    ws["A1"] = f"Admission Impact & Performance so far: Part 1 ({start_date.strftime('%d %b')} - {end_date.strftime('%d %b')})"
+    apply_cell_style(ws["A1"], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+
+    headers = ["IPD Opportunities", "Count", "Distribution", "Notes"]
+    for idx, h in enumerate(headers, start=1):
+        cell = ws.cell(row=3, column=idx, value=h)
+        apply_cell_style(cell, bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+
+    ip_df = detail_df[detail_df['task_type'] == 'ip_admission'].copy() if not detail_df.empty else pd.DataFrame()
+    if ip_df.empty:
+        ws.merge_cells("A4:D4")
+        ws["A4"] = "No IP admission opportunities found for selected date range."
+        apply_cell_style(ws["A4"], align_h='left')
+        ws.column_dimensions['A'].width = 46
+        ws.column_dimensions['B'].width = 18
+        ws.column_dimensions['C'].width = 16
+        ws.column_dimensions['D'].width = 36
+        return
+
+    total = int(len(ip_df))
+    status_counts = ip_df['status'].fillna('pending').value_counts().to_dict()
+
+    admitted = int(status_counts.get('visited', 0))
+    bookings = int(status_counts.get('booking', 0))
+    follow_up = int(status_counts.get('follow_up', 0))
+    insurance_pending = int(status_counts.get('insurance_loan_pending', 0))
+    cost_help = int(status_counts.get('cost_help', 0))
+    reports_dependency = int(status_counts.get('waiting_for_doctor_reports', 0))
+    second_opinion = int(status_counts.get('second_opinion', 0))
+    closed = int(status_counts.get('not_interested', 0))
+    not_connected = int(status_counts.get('not_connected', 0))
+    pending = int(status_counts.get('pending', 0))
+
+    attempted = max(0, total - pending)
+    connected = max(0, total - pending - not_connected)
+    conversion = int((((admitted + bookings) / connected) * 100) + 0.5) if connected else 0
+
+    rows = [
+        ("Total Opportunities", total, "100%", ""),
+        ("Attempted", attempted, f"{_pct_int(attempted, total)}%", ""),
+        ("Connected", connected, f"{_pct_int(connected, attempted if attempted else total)}%", ""),
+        ("Admitted", admitted, f"{_pct_int(admitted, connected)}%", ""),
+        ("Future Bookings", bookings, f"{_pct_int(bookings, connected)}%", ""),
+        ("Conversion ((Admitted + Bookings) / Connected)", f"{conversion}%", "", ""),
+        ("Follow up", follow_up, f"{_pct_int(follow_up, connected)}%", ""),
+        ("Insurance Loan Pending", insurance_pending, f"{_pct_int(insurance_pending, connected)}%", ""),
+        ("Cost Help", cost_help, f"{_pct_int(cost_help, connected)}%", ""),
+        ("Doctors / Reports Dependency", reports_dependency, f"{_pct_int(reports_dependency, connected)}%", ""),
+        ("Second Opinion", second_opinion, f"{_pct_int(second_opinion, connected)}%", ""),
+        ("Closed", closed, f"{_pct_int(closed, connected)}%", ""),
+        ("Not Connected", not_connected, f"{_pct_int(not_connected, attempted if attempted else total)}%", ""),
+        ("Pending", pending, f"{_pct_int(pending, total)}%", ""),
+    ]
+
+    row = 4
+    for label, value, dist, notes in rows:
+        ws.cell(row=row, column=1, value=label)
+        ws.cell(row=row, column=2, value=value)
+        ws.cell(row=row, column=3, value=dist)
+        ws.cell(row=row, column=4, value=notes)
+
+        bg = None
+        font_color = COLORS['black']
+        bold = False
+        if label in {"Admitted", "Future Bookings"}:
+            bg = COLORS['light_green']
+        elif label.startswith("Conversion"):
+            bg = COLORS['green']
+            font_color = COLORS['white']
+            bold = True
+        elif label == "Closed":
+            bg = COLORS['red']
+            font_color = COLORS['white']
+            bold = True
+        elif label == "Pending":
+            bg = 'E5EA7A'
+        elif label == "Not Connected":
+            bg = COLORS['peach']
+        elif label in {"Follow up", "Insurance Loan Pending", "Cost Help", "Doctors / Reports Dependency", "Second Opinion"}:
+            bg = COLORS['light_blue_2']
+
+        apply_cell_style(ws.cell(row=row, column=1), bg_color=bg, font_color=font_color, bold=bold, align_h='center')
+        apply_cell_style(ws.cell(row=row, column=2), bg_color=bg, font_color=font_color, bold=bold, align_h='center')
+        apply_cell_style(ws.cell(row=row, column=3), bg_color=bg, font_color=font_color, bold=bold, align_h='center')
+        apply_cell_style(ws.cell(row=row, column=4), bg_color=bg, font_color=font_color, bold=bold, align_h='left')
+        row += 1
+
+    ws.column_dimensions['A'].width = 44
+    ws.column_dimensions['B'].width = 18
+    ws.column_dimensions['C'].width = 16
+    ws.column_dimensions['D'].width = 38
+
+    print("Sheet: Admission Impact P1 created")
+
 def create_generic_distribution_sheet(wb, sheet_name, title, header1, rows, total):
     """Generic 3-column distribution table: label/count/distribution"""
     ws = wb.create_sheet(sheet_name)
@@ -1430,7 +1625,6 @@ def _build_agent_wise_metrics(engagement_df):
         'follow_up': 'Follow Up'
     }
     action_order = ['Admissions', 'Radiology', 'Follow Up']
-    priority_map = {'visited': 1, 'booking': 2, 'follow_up': 3, 'not_interested': 4}
 
     df = engagement_df.copy()
     df['agent'] = df['agent_first_name'].fillna('Unknown')
@@ -1446,7 +1640,7 @@ def _build_agent_wise_metrics(engagement_df):
     )
     df = df[df['action_type'].isin(action_key_to_name.keys())].copy()
     df['action_name'] = df['action_type'].map(action_key_to_name)
-    df['priority'] = df['resolved_bucket'].map(priority_map).fillna(99)
+    df['priority'] = df['resolved_bucket'].map({'visited': 1, 'booking': 2, 'follow_up': 3, 'not_interested': 4}).fillna(99)
 
     metrics_by_agent = {}
     for agent in sorted(df['agent'].dropna().unique().tolist()):
@@ -1716,6 +1910,251 @@ def create_avg_outreach_sheet(wb, engagement_df):
     ws.column_dimensions['C'].width = 26
     ws.column_dimensions['D'].width = 28
 
+def create_ipd_advised_weekly_trend_sheet(wb, daily_df, start_date, end_date):
+    """Create week-to-week IPD advised trend with avg % line."""
+    ws = wb.create_sheet("IPD Weekly Trend")
+    ws.merge_cells('A1:E1')
+
+    if daily_df.empty:
+        avg_pct = 0
+    else:
+        total_opd = int(daily_df['opd_count'].sum())
+        total_ipd = int(daily_df['ipd_advised_count'].sum())
+        avg_pct = int(round((total_ipd * 100 / total_opd), 0)) if total_opd else 0
+
+    ws['A1'] = f"IPD advised week wise trend (avg {avg_pct}%)"
+    apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+
+    headers = ['Week', 'OPD Count', 'IPD Advised Count', 'IPD Advised %']
+    for i, h in enumerate(headers, start=1):
+        c = ws.cell(row=3, column=i, value=h)
+        apply_cell_style(c, bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+
+    if daily_df.empty:
+        ws['A4'] = 'No data available for selected date range'
+        apply_cell_style(ws['A4'], align_h='left')
+        ws.column_dimensions['A'].width = 40
+        return
+
+    tmp = daily_df.copy()
+    tmp['visit_date_ist'] = pd.to_datetime(tmp['visit_date_ist']).dt.tz_localize(None)
+    start_ts = pd.Timestamp(start_date)
+    tmp['week_index'] = ((tmp['visit_date_ist'].dt.floor('D') - start_ts).dt.days // 7).clip(lower=0)
+    tmp['week_start'] = start_ts + pd.to_timedelta(tmp['week_index'] * 7, unit='D')
+    tmp['week_end'] = tmp['week_start'] + pd.to_timedelta(6, unit='D')
+
+    weekly = tmp.groupby(['week_start', 'week_end'], as_index=False).agg(
+        opd_count=('opd_count', 'sum'),
+        ipd_advised_count=('ipd_advised_count', 'sum')
+    ).sort_values('week_start')
+    weekly['ipd_advised_pct'] = weekly.apply(
+        lambda r: round((r['ipd_advised_count'] * 100.0 / r['opd_count']), 2) if r['opd_count'] else 0.0,
+        axis=1
+    )
+
+    row = 4
+    for _, r in weekly.iterrows():
+        ws[f'A{row}'] = f"{r['week_start'].strftime('%b %d')} - {r['week_end'].strftime('%b %d')}"
+        ws[f'B{row}'] = int(r['opd_count'])
+        ws[f'C{row}'] = int(r['ipd_advised_count'])
+        ws[f'D{row}'] = float(r['ipd_advised_pct'])
+        ws[f'E{row}'] = f"{int(round(r['ipd_advised_pct'], 0))}%"
+        for col in ['A', 'B', 'C', 'D', 'E']:
+            apply_cell_style(ws[f'{col}{row}'], align_h='center')
+        row += 1
+
+    ws.column_dimensions['A'].width = 22
+    ws.column_dimensions['B'].width = 14
+    ws.column_dimensions['C'].width = 18
+    ws.column_dimensions['D'].width = 14
+    ws.column_dimensions['E'].width = 14
+
+    bar = BarChart()
+    bar.type = "col"
+    bar.style = 10
+    bar.title = None
+    bar.y_axis.title = "Count"
+    bar.height = 9
+    bar.width = 20
+
+    bar_data = Reference(ws, min_col=2, min_row=3, max_row=row - 1, max_col=3)
+    cats = Reference(ws, min_col=1, min_row=4, max_row=row - 1)
+    bar.add_data(bar_data, titles_from_data=True)
+    bar.set_categories(cats)
+
+    if len(bar.series) > 0:
+        bar.series[0].graphicalProperties.solidFill = "5BC0DE"
+    if len(bar.series) > 1:
+        bar.series[1].graphicalProperties.solidFill = "ED7D31"
+
+    line = LineChart()
+    line.y_axis.title = "IPD Advised %"
+    line.y_axis.axId = 200
+    line.y_axis.crosses = "max"
+    line_data = Reference(ws, min_col=4, min_row=3, max_row=row - 1, max_col=4)
+    line.add_data(line_data, titles_from_data=True)
+    line.set_categories(cats)
+    if line.series:
+        line.series[0].graphicalProperties.solidFill = "FFFFFF"
+        line.series[0].graphicalProperties.line.solidFill = "FFFFFF"
+
+    bar += line
+    ws.add_chart(bar, "G3")
+
+def create_department_ipd_advised_trend_sheet(wb, dept_df):
+    """Create department-wise advised trend with count bars and advised % line."""
+    ws = wb.create_sheet("Dept Advised Trend")
+    ws.merge_cells('A1:E1')
+
+    if dept_df.empty:
+        avg_pct = 0
+    else:
+        total_opd = int(dept_df['opd_count'].sum())
+        total_ipd = int(dept_df['ipd_advised_count'].sum())
+        avg_pct = int(round((total_ipd * 100 / total_opd), 0)) if total_opd else 0
+
+    ws['A1'] = f"Department wise advised trend (avg {avg_pct}%)"
+    apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+
+    headers = ['Department', 'OPD Count', 'IPD Advised Count', 'IPD Advised %', 'IPD Advised % Label']
+    for i, h in enumerate(headers, start=1):
+        cell = ws.cell(row=3, column=i, value=h)
+        apply_cell_style(cell, bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+
+    if dept_df.empty:
+        ws['A4'] = 'No data available for selected date range'
+        apply_cell_style(ws['A4'], align_h='left')
+        ws.column_dimensions['A'].width = 40
+        return
+
+    ddf = dept_df.copy()
+    ddf['ipd_advised_pct'] = ddf.apply(
+        lambda r: round((r['ipd_advised_count'] * 100.0 / r['opd_count']), 2) if r['opd_count'] else 0.0,
+        axis=1
+    )
+
+    row = 4
+    for _, r in ddf.iterrows():
+        ws[f'A{row}'] = str(r['department'])
+        ws[f'B{row}'] = int(r['opd_count'])
+        ws[f'C{row}'] = int(r['ipd_advised_count'])
+        ws[f'D{row}'] = float(r['ipd_advised_pct'])
+        ws[f'E{row}'] = f"{int(round(r['ipd_advised_pct'], 0))}%"
+        for col in ['A', 'B', 'C', 'D', 'E']:
+            apply_cell_style(ws[f'{col}{row}'], align_h='center')
+        row += 1
+
+    ws.column_dimensions['A'].width = 22
+    ws.column_dimensions['B'].width = 14
+    ws.column_dimensions['C'].width = 18
+    ws.column_dimensions['D'].width = 14
+    ws.column_dimensions['E'].width = 16
+
+    bar = BarChart()
+    bar.type = "col"
+    bar.style = 10
+    bar.title = None
+    bar.y_axis.title = "Count"
+    bar.height = 9
+    bar.width = 20
+    bar_data = Reference(ws, min_col=2, min_row=3, max_row=row - 1, max_col=3)
+    cats = Reference(ws, min_col=1, min_row=4, max_row=row - 1)
+    bar.add_data(bar_data, titles_from_data=True)
+    bar.set_categories(cats)
+    if len(bar.series) > 0:
+        bar.series[0].graphicalProperties.solidFill = "5BC0DE"
+    if len(bar.series) > 1:
+        bar.series[1].graphicalProperties.solidFill = "ED7D31"
+
+    line = LineChart()
+    line.y_axis.title = "IPD Advised %"
+    line.y_axis.axId = 300
+    line.y_axis.crosses = "max"
+    line_data = Reference(ws, min_col=4, min_row=3, max_row=row - 1, max_col=4)
+    line.add_data(line_data, titles_from_data=True)
+    line.set_categories(cats)
+    if line.series:
+        line.series[0].graphicalProperties.solidFill = "FFFFFF"
+        line.series[0].graphicalProperties.line.solidFill = "FFFFFF"
+
+    bar += line
+    ws.add_chart(bar, "G3")
+
+def create_weekly_attempts_trend_sheet(wb, engagement_df, start_date, end_date):
+    """Create week-on-week average attempts/day trend from call history."""
+    ws = wb.create_sheet("Weekly Attempts Trend")
+    ws.merge_cells('A1:C1')
+
+    if engagement_df.empty:
+        avg_attempts = 0
+    else:
+        uniq_calls = engagement_df[['call_history_id', 'call_date']].dropna(subset=['call_history_id']).drop_duplicates()
+        total_days = max((end_date - start_date).days + 1, 1)
+        avg_attempts = int(round(len(uniq_calls) / total_days, 0))
+
+    ws['A1'] = f"Week-on-week average attempts / day trend (avg {avg_attempts} attempts/day)"
+    apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+
+    ws['A3'] = 'Week'
+    ws['B3'] = 'Avg Attempts/Day'
+    ws['C3'] = 'Label'
+    for col in ['A3', 'B3', 'C3']:
+        apply_cell_style(ws[col], bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+
+    if engagement_df.empty:
+        ws['A4'] = 'No attempts data available for selected date range'
+        apply_cell_style(ws['A4'], align_h='left')
+        ws.column_dimensions['A'].width = 45
+        return
+
+    calls = engagement_df[['call_history_id', 'call_date']].dropna(subset=['call_history_id']).drop_duplicates().copy()
+    calls['call_date'] = pd.to_datetime(calls['call_date']).dt.tz_localize(None)
+    daily = calls.groupby(calls['call_date'].dt.date)['call_history_id'].nunique().reset_index()
+    daily.columns = ['call_date', 'attempts_count']
+    daily['call_date'] = pd.to_datetime(daily['call_date'])
+
+    start_ts = pd.Timestamp(start_date)
+    daily['week_index'] = ((daily['call_date'].dt.floor('D') - start_ts).dt.days // 7).clip(lower=0)
+    daily['week_start'] = start_ts + pd.to_timedelta(daily['week_index'] * 7, unit='D')
+    daily['week_end'] = daily['week_start'] + pd.to_timedelta(6, unit='D')
+
+    weekly = daily.groupby(['week_start', 'week_end'], as_index=False).agg(
+        total_attempts=('attempts_count', 'sum')
+    ).sort_values('week_start')
+    weekly['avg_attempts_per_day'] = (weekly['total_attempts'] / 7.0).round(0).astype(int)
+
+    row = 4
+    for _, r in weekly.iterrows():
+        ws[f'A{row}'] = f"{r['week_start'].strftime('%b %d')} - {r['week_end'].strftime('%b %d')}"
+        ws[f'B{row}'] = int(r['avg_attempts_per_day'])
+        ws[f'C{row}'] = int(r['avg_attempts_per_day'])
+        apply_cell_style(ws[f'A{row}'], align_h='center')
+        apply_cell_style(ws[f'B{row}'], align_h='center')
+        apply_cell_style(ws[f'C{row}'], align_h='center')
+        row += 1
+
+    ws.column_dimensions['A'].width = 22
+    ws.column_dimensions['B'].width = 18
+    ws.column_dimensions['C'].width = 12
+
+    chart = BarChart()
+    chart.type = "col"
+    chart.style = 10
+    chart.title = None
+    chart.y_axis.title = "Avg Attempts/Day"
+    chart.height = 9
+    chart.width = 20
+    chart.legend = None
+
+    data = Reference(ws, min_col=2, min_row=3, max_row=row - 1, max_col=2)
+    cats = Reference(ws, min_col=1, min_row=4, max_row=row - 1)
+    chart.add_data(data, titles_from_data=True)
+    chart.set_categories(cats)
+    if chart.series:
+        chart.series[0].graphicalProperties.solidFill = COLORS['dark_blue']
+
+    ws.add_chart(chart, "E3")
+
 # ============================================================================
 # MAIN FUNCTION
 # ============================================================================
@@ -1753,6 +2192,14 @@ def main():
         print("\n3. Fetching patient engagement data...")
         engagement_df, pending_df = fetch_patient_engagement_data(start_date, end_date, center_name)
         print(f"   Found {len(engagement_df)} engagement records")
+
+        print("\n4. Fetching IPD advised daily counts...")
+        ipd_daily_df = fetch_daily_ipd_advised_counts(start_date, end_date, center_name)
+        print(f"   Found {len(ipd_daily_df)} days of IPD trend data")
+
+        print("\n5. Fetching department-wise advised counts...")
+        department_ipd_df = fetch_department_ipd_advised_counts(start_date, end_date, center_name)
+        print(f"   Found {len(department_ipd_df)} departments for advised trend")
         
         # Calculate patient engagement metrics
         print("\nCalculating patient engagement metrics...")
@@ -1776,7 +2223,8 @@ def main():
             "Department Trend",
             f"Prescription Upload Trend : {end_date.strftime('%d/%m/%Y')}    Total : {total_prescriptions}",
             "Department",
-            [(str(r['department']).title(), int(r['prescriptions_count'])) for _, r in department_df.iterrows()],
+            [((str(r['department']).strip() if pd.notna(r['department']) else "(Blank)"), int(r['prescriptions_count']))
+             for _, r in department_df.iterrows()],
             total_prescriptions
         )
         create_opportunities_sheet(wb, opportunities_df, end_date, total_prescriptions)
@@ -1793,6 +2241,7 @@ def main():
             sheet_name="Patient Engagement ARF",
             title_prefix="Patient Engagement Performance"
         )
+        create_ipd_admission_impact_sheet(wb, opportunities_detail_df, start_date, end_date)
         create_agent_performance_sheet(wb, engagement_df, start_date, end_date)
         create_generic_distribution_sheet(
             wb,
@@ -1803,6 +2252,9 @@ def main():
             total_prescriptions
         )
         create_avg_outreach_sheet(wb, engagement_df)
+        create_ipd_advised_weekly_trend_sheet(wb, ipd_daily_df, start_date, end_date)
+        create_department_ipd_advised_trend_sheet(wb, department_ipd_df)
+        create_weekly_attempts_trend_sheet(wb, engagement_df, start_date, end_date)
         
         # Save workbook with retry logic
         filename = f"Daily_Analytics_Report_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}.xlsx"

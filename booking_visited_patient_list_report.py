@@ -51,16 +51,20 @@ def fetch_booking_patient_lists(start_date, end_date):
         SELECT
             c.patient_id,
             c.call_reason,
+            ch.remarks,
             c.created_at,
             c.created_at_ist
         FROM calls_in_range c
+        INNER JOIN public.call_history ch
+            ON ch.id = c.id
         WHERE c.call_status = 'connected'
           AND c.call_reason IN ('booking', 'visited')
     ),
-    booking_patient_latest AS (
+    booking_visited_latest AS (
         SELECT DISTINCT ON (b.patient_id)
             b.patient_id,
             b.call_reason,
+            b.remarks,
             b.created_at_ist,
             cc.connected_calls
         FROM booking_visited_candidates b
@@ -69,10 +73,21 @@ def fetch_booking_patient_lists(start_date, end_date):
         WHERE cc.connected_calls >= 2
         ORDER BY b.patient_id, b.created_at DESC
     ),
+    booking_patient_latest AS (
+        SELECT *
+        FROM booking_visited_latest
+        WHERE call_reason = 'booking'
+    ),
+    visited_patient_latest AS (
+        SELECT *
+        FROM booking_visited_latest
+        WHERE call_reason = 'visited'
+    ),
     first_connected_overall AS (
         SELECT
             ch.patient_id,
             LOWER(COALESCE(ch.call_reason, '')) AS call_reason,
+            ch.remarks,
             ch.created_at,
             ROW_NUMBER() OVER (
                 PARTITION BY ch.patient_id
@@ -84,6 +99,7 @@ def fetch_booking_patient_lists(start_date, end_date):
     first_call_visited AS (
         SELECT
             f.patient_id,
+            f.remarks,
             f.created_at
         FROM first_connected_overall f
         WHERE f.rn = 1
@@ -93,6 +109,8 @@ def fetch_booking_patient_lists(start_date, end_date):
     SELECT
         'booking_patient' AS report_type,
         p.uhid,
+        p.client_uhid,
+        p.phone,
         b.patient_id,
         p.name AS patient_name,
         COALESCE(
@@ -106,6 +124,7 @@ def fetch_booking_patient_lists(start_date, end_date):
             'Unknown'
         ) AS doctor_name,
         INITCAP(b.call_reason) AS status,
+        b.remarks,
         b.connected_calls,
         b.created_at_ist
     FROM booking_patient_latest b
@@ -126,8 +145,48 @@ def fetch_booking_patient_lists(start_date, end_date):
     UNION ALL
 
     SELECT
+        'visited_patient' AS report_type,
+        p.uhid,
+        p.client_uhid,
+        p.phone,
+        v.patient_id,
+        p.name AS patient_name,
+        COALESCE(
+            NULLIF(TRIM(pv.department), ''),
+            NULLIF(TRIM(dep.name), ''),
+            'Unknown'
+        ) AS department,
+        COALESCE(
+            NULLIF(TRIM(pv.doctor_name), ''),
+            NULLIF(TRIM(d.name), ''),
+            'Unknown'
+        ) AS doctor_name,
+        INITCAP(v.call_reason) AS status,
+        v.remarks,
+        v.connected_calls,
+        v.created_at_ist
+    FROM visited_patient_latest v
+    LEFT JOIN public.patients p
+        ON p.id = v.patient_id
+    LEFT JOIN LATERAL (
+        SELECT pv1.*
+        FROM public.patient_visits pv1
+        WHERE pv1.patient_id = v.patient_id
+        ORDER BY pv1.visit_date DESC
+        LIMIT 1
+    ) pv ON TRUE
+    LEFT JOIN public.doctors d
+        ON d.id = pv.doctor_id
+    LEFT JOIN public.departments dep
+        ON dep.id = d.department_id
+
+    UNION ALL
+
+    SELECT
         'first_call_visited' AS report_type,
         p.uhid,
+        p.client_uhid,
+        p.phone,
         f.patient_id,
         p.name AS patient_name,
         COALESCE(
@@ -141,6 +200,7 @@ def fetch_booking_patient_lists(start_date, end_date):
             'Unknown'
         ) AS doctor_name,
         'Visited' AS status,
+        f.remarks,
         1 AS connected_calls,
         (f.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata') AS created_at_ist
     FROM first_call_visited f
@@ -169,18 +229,30 @@ def fetch_booking_patient_lists(start_date, end_date):
     if df.empty:
         empty_cols = [
             "uhid",
+            "client_uhid",
+            "phone",
             "patient_id",
             "patient_name",
             "department",
             "doctor_name",
             "status",
+            "remarks",
             "connected_calls",
             "created_at_ist",
         ]
-        return pd.DataFrame(columns=empty_cols), pd.DataFrame(columns=empty_cols)
+        return (
+            pd.DataFrame(columns=empty_cols),
+            pd.DataFrame(columns=empty_cols),
+            pd.DataFrame(columns=empty_cols),
+        )
 
     booking_df = (
         df[df["report_type"] == "booking_patient"]
+        .drop(columns=["report_type"])
+        .reset_index(drop=True)
+    )
+    visited_df = (
+        df[df["report_type"] == "visited_patient"]
         .drop(columns=["report_type"])
         .reset_index(drop=True)
     )
@@ -189,7 +261,7 @@ def fetch_booking_patient_lists(start_date, end_date):
         .drop(columns=["report_type"])
         .reset_index(drop=True)
     )
-    return booking_df, first_call_df
+    return booking_df, visited_df, first_call_df
 
 
 def style_header(cell):
@@ -216,7 +288,7 @@ def style_cell(cell):
 
 
 def write_sheet(ws, title, df):
-    columns = ["S. No", "UHID", "patient_id", "patient name", "department", "doctor name", "status", "connected calls", "created_at"]
+    columns = ["S. No", "UHID", "client_uhid", "phone", "patient_id", "patient name", "department", "doctor name", "status", "remarks", "connected calls", "created_at"]
     ws.title = title
 
     for idx, col_name in enumerate(columns, start=1):
@@ -231,11 +303,14 @@ def write_sheet(ws, title, df):
             values = [
                 i,
                 row.uhid,
+                row.client_uhid,
+                row.phone,
                 str(row.patient_id),
                 row.patient_name,
                 row.department,
                 row.doctor_name,
                 row.status,
+                row.remarks,
                 int(row.connected_calls) if pd.notna(row.connected_calls) else "",
                 row.created_at_ist.strftime("%d-%m-%Y %H:%M:%S") if pd.notna(row.created_at_ist) else "",
             ]
@@ -243,7 +318,7 @@ def write_sheet(ws, title, df):
                 ws.cell(row=i + 1, column=col_idx, value=value)
                 style_cell(ws.cell(row=i + 1, column=col_idx))
 
-    widths = [8, 18, 38, 28, 22, 28, 14, 16, 22]
+    widths = [8, 18, 18, 16, 30, 28, 22, 28, 14, 32, 16, 22]
     for idx, width in enumerate(widths, start=1):
         ws.column_dimensions[chr(64 + idx)].width = width
 
@@ -271,32 +346,38 @@ def main():
         break
 
     print("\nFetching booking patient lists...")
-    booking_patients_df, first_call_visited_df = fetch_booking_patient_lists(start_date, end_date)
-    print(f"Found {len(booking_patients_df)} booking/visited patients with >=2 connected calls")
+    booking_patients_df, visited_patients_df, first_call_visited_df = fetch_booking_patient_lists(start_date, end_date)
+    print(f"Found {len(booking_patients_df)} booking patients with >=2 connected calls")
+    print(f"Found {len(visited_patients_df)} visited patients with >=2 connected calls")
     print(f"Found {len(first_call_visited_df)} patients whose first connected call is visited")
 
     wb = Workbook()
     default_sheet = wb.active
     wb.remove(default_sheet)
 
-    ws1 = wb.create_sheet("Booking Patient", 0)
-    write_sheet(ws1, "Booking Patient", booking_patients_df)
+    ws1 = wb.create_sheet("Booking >2 Connected", 0)
+    write_sheet(ws1, "Booking >2 Connected", booking_patients_df)
 
-    ws2 = wb.create_sheet("First Call Visited", 1)
-    write_sheet(ws2, "First Call Visited", first_call_visited_df)
+    ws2 = wb.create_sheet("Visited >2 Connected", 1)
+    write_sheet(ws2, "Visited >2 Connected", visited_patients_df)
+
+    ws3 = wb.create_sheet("First Call Visited", 2)
+    write_sheet(ws3, "First Call Visited", first_call_visited_df)
 
     ws0 = wb.create_sheet("Summary", 0)
     ws0["A1"] = "Metric"
     ws0["B1"] = "Count"
     style_header(ws0["A1"])
     style_header(ws0["B1"])
-    ws0["A2"] = "Booking/Visited Patients (Connected Calls >= 2)"
+    ws0["A2"] = "Booking Patients (Connected Calls >= 2)"
     ws0["B2"] = len(booking_patients_df)
-    ws0["A3"] = "First Connected Call = Visited"
-    ws0["B3"] = len(first_call_visited_df)
-    ws0["A4"] = "Date Range"
-    ws0["B4"] = f"{start_str} to {end_str}"
-    for row in range(2, 5):
+    ws0["A3"] = "Visited Patients (Connected Calls >= 2)"
+    ws0["B3"] = len(visited_patients_df)
+    ws0["A4"] = "First Connected Call = Visited"
+    ws0["B4"] = len(first_call_visited_df)
+    ws0["A5"] = "Date Range"
+    ws0["B5"] = f"{start_str} to {end_str}"
+    for row in range(2, 6):
         style_cell(ws0[f"A{row}"])
         style_cell(ws0[f"B{row}"])
     ws0.column_dimensions["A"].width = 35
