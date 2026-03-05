@@ -35,6 +35,8 @@ def fetch_booking_patient_lists(start_date, end_date):
             ch.patient_id,
             LOWER(COALESCE(ch.call_status, '')) AS call_status,
             LOWER(COALESCE(ch.call_reason, '')) AS call_reason,
+            ch.created_by_id,
+            ch.remarks,
             ch.created_at,
             (ch.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata') AS created_at_ist
         FROM public.call_history ch
@@ -49,14 +51,14 @@ def fetch_booking_patient_lists(start_date, end_date):
     ),
     booking_visited_candidates AS (
         SELECT
+            c.id,
             c.patient_id,
             c.call_reason,
-            ch.remarks,
+            c.created_by_id,
+            c.remarks,
             c.created_at,
             c.created_at_ist
         FROM calls_in_range c
-        INNER JOIN public.call_history ch
-            ON ch.id = c.id
         WHERE c.call_status = 'connected'
           AND c.call_reason IN ('booking', 'visited')
     ),
@@ -64,6 +66,7 @@ def fetch_booking_patient_lists(start_date, end_date):
         SELECT DISTINCT ON (b.patient_id)
             b.patient_id,
             b.call_reason,
+            b.created_by_id,
             b.remarks,
             b.created_at_ist,
             cc.connected_calls
@@ -87,6 +90,7 @@ def fetch_booking_patient_lists(start_date, end_date):
         SELECT
             ch.patient_id,
             LOWER(COALESCE(ch.call_reason, '')) AS call_reason,
+            ch.created_by_id,
             ch.remarks,
             ch.created_at,
             ROW_NUMBER() OVER (
@@ -99,6 +103,7 @@ def fetch_booking_patient_lists(start_date, end_date):
     first_call_visited AS (
         SELECT
             f.patient_id,
+            f.created_by_id,
             f.remarks,
             f.created_at
         FROM first_connected_overall f
@@ -112,6 +117,8 @@ def fetch_booking_patient_lists(start_date, end_date):
         p.client_uhid,
         p.phone,
         b.patient_id,
+        COALESCE(NULLIF(TRIM(u.first_name || ' ' || u.last_name), ''), b.created_by_id) AS agent_name,
+        UPPER(COALESCE(NULLIF(TRIM(va.workflow_type), ''), 'unknown')) AS workflow_type,
         p.name AS patient_name,
         COALESCE(
             NULLIF(TRIM(pv.department), ''),
@@ -137,10 +144,19 @@ def fetch_booking_patient_lists(start_date, end_date):
         ORDER BY pv1.visit_date DESC
         LIMIT 1
     ) pv ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT va1.workflow_type
+        FROM public.visits_actions va1
+        WHERE va1.patient_id = b.patient_id
+        ORDER BY va1.created_at DESC
+        LIMIT 1
+    ) va ON TRUE
     LEFT JOIN public.doctors d
         ON d.id = pv.doctor_id
     LEFT JOIN public.departments dep
         ON dep.id = d.department_id
+    LEFT JOIN public.users u
+        ON u.id = b.created_by_id
 
     UNION ALL
 
@@ -150,6 +166,8 @@ def fetch_booking_patient_lists(start_date, end_date):
         p.client_uhid,
         p.phone,
         v.patient_id,
+        COALESCE(NULLIF(TRIM(u.first_name || ' ' || u.last_name), ''), v.created_by_id) AS agent_name,
+        UPPER(COALESCE(NULLIF(TRIM(va.workflow_type), ''), 'unknown')) AS workflow_type,
         p.name AS patient_name,
         COALESCE(
             NULLIF(TRIM(pv.department), ''),
@@ -175,10 +193,19 @@ def fetch_booking_patient_lists(start_date, end_date):
         ORDER BY pv1.visit_date DESC
         LIMIT 1
     ) pv ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT va1.workflow_type
+        FROM public.visits_actions va1
+        WHERE va1.patient_id = v.patient_id
+        ORDER BY va1.created_at DESC
+        LIMIT 1
+    ) va ON TRUE
     LEFT JOIN public.doctors d
         ON d.id = pv.doctor_id
     LEFT JOIN public.departments dep
         ON dep.id = d.department_id
+    LEFT JOIN public.users u
+        ON u.id = v.created_by_id
 
     UNION ALL
 
@@ -188,6 +215,8 @@ def fetch_booking_patient_lists(start_date, end_date):
         p.client_uhid,
         p.phone,
         f.patient_id,
+        COALESCE(NULLIF(TRIM(u.first_name || ' ' || u.last_name), ''), f.created_by_id) AS agent_name,
+        UPPER(COALESCE(NULLIF(TRIM(va.workflow_type), ''), 'unknown')) AS workflow_type,
         p.name AS patient_name,
         COALESCE(
             NULLIF(TRIM(pv.department), ''),
@@ -213,10 +242,19 @@ def fetch_booking_patient_lists(start_date, end_date):
         ORDER BY pv1.visit_date DESC
         LIMIT 1
     ) pv ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT va1.workflow_type
+        FROM public.visits_actions va1
+        WHERE va1.patient_id = f.patient_id
+        ORDER BY va1.created_at DESC
+        LIMIT 1
+    ) va ON TRUE
     LEFT JOIN public.doctors d
         ON d.id = pv.doctor_id
     LEFT JOIN public.departments dep
         ON dep.id = d.department_id
+    LEFT JOIN public.users u
+        ON u.id = f.created_by_id
     ORDER BY created_at_ist DESC, patient_name ASC;
     """
 
@@ -232,6 +270,8 @@ def fetch_booking_patient_lists(start_date, end_date):
             "client_uhid",
             "phone",
             "patient_id",
+            "agent_name",
+            "workflow_type",
             "patient_name",
             "department",
             "doctor_name",
@@ -288,7 +328,7 @@ def style_cell(cell):
 
 
 def write_sheet(ws, title, df):
-    columns = ["S. No", "UHID", "client_uhid", "phone", "patient_id", "patient name", "department", "doctor name", "status", "remarks", "connected calls", "created_at"]
+    columns = ["S. No", "client_uhid", "phone", "patient_id", "patient name", "doctor name", "department", "agent name", "workflow type", "remarks", "connected calls", "status", "created_at"]
     ws.title = title
 
     for idx, col_name in enumerate(columns, start=1):
@@ -302,23 +342,24 @@ def write_sheet(ws, title, df):
         for i, row in enumerate(df.itertuples(index=False), start=1):
             values = [
                 i,
-                row.uhid,
                 row.client_uhid,
                 row.phone,
                 str(row.patient_id),
                 row.patient_name,
-                row.department,
                 row.doctor_name,
-                row.status,
+                row.department,
+                row.agent_name,
+                row.workflow_type,
                 row.remarks,
                 int(row.connected_calls) if pd.notna(row.connected_calls) else "",
+                row.status,
                 row.created_at_ist.strftime("%d-%m-%Y %H:%M:%S") if pd.notna(row.created_at_ist) else "",
             ]
             for col_idx, value in enumerate(values, start=1):
                 ws.cell(row=i + 1, column=col_idx, value=value)
                 style_cell(ws.cell(row=i + 1, column=col_idx))
 
-    widths = [8, 18, 18, 16, 30, 28, 22, 28, 14, 32, 16, 22]
+    widths = [8, 18, 16, 30, 28, 28, 22, 24, 14, 34, 16, 14, 22]
     for idx, width in enumerate(widths, start=1):
         ws.column_dimensions[chr(64 + idx)].width = width
 

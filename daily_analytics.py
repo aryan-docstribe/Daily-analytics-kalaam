@@ -846,12 +846,12 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
     metrics['Unique Patient Outreach'] = df['patient_id'].nunique()
     
     # 3. Total Patient Educated (Connected)
-    # Latest call of a patient in date window decides connected vs not-connected bucket.
-    patient_day_connected = (
-        df[df['call_status_norm'] == 'connected'][['patient_id', 'call_date']]
-          .drop_duplicates()
+    # Latest call per patient/day decides connected vs not-connected bucket.
+    latest_patient_day_df = (
+        df.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
+          .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
     )
-    total_connected = patient_day_connected['patient_id'].nunique()
+    total_connected = latest_patient_day_df[latest_patient_day_df['call_status_norm'] == 'connected']['patient_id'].nunique()
     metrics['Total Patient Educated (Connected)'] = total_connected
     
     # 4. Not Connected
@@ -878,9 +878,8 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
             action_df.sort_values(['patient_id', 'call_date', 'priority', 'call_history_id'], ascending=[True, True, True, False])
                      .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
         )
-        latest_connected_action_df = (
-            action_df[action_df['call_status_norm'] == 'connected']
-                .sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
+        latest_action_df = (
+            action_df.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
                 .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
         )
         
@@ -888,16 +887,19 @@ def calculate_patient_engagement_metrics(df, pending_df, start_date, end_date):
         unique_outreach = priority_df['patient_id'].nunique()
         
         # Connected patients
-        unique_connected = latest_connected_action_df['patient_id'].nunique()
+        unique_connected = latest_action_df[latest_action_df['call_status_norm'] == 'connected']['patient_id'].nunique()
         
         # Not connected
         unique_not_connected = unique_outreach - unique_connected
         
         # Connected opportunities breakdown
-        completed = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'visited']['patient_id'].nunique()
-        bookings = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'booking']['patient_id'].nunique()
-        follow_up = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'follow_up']['patient_id'].nunique()
-        not_interested = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'not_interested']['patient_id'].nunique()
+        # Actionable split should follow priority for patient/day across multiple call reasons.
+        # Also count only those patient IDs whose latest status for that day is connected.
+        connected_priority_df = priority_df[priority_df['call_status_norm'] == 'connected']
+        completed = connected_priority_df[connected_priority_df['resolved_bucket'] == 'visited']['patient_id'].nunique()
+        bookings = connected_priority_df[connected_priority_df['resolved_bucket'] == 'booking']['patient_id'].nunique()
+        follow_up = connected_priority_df[connected_priority_df['resolved_bucket'] == 'follow_up']['patient_id'].nunique()
+        not_interested = connected_priority_df[connected_priority_df['resolved_bucket'] == 'not_interested']['patient_id'].nunique()
         
         # Care Impact Rate
         care_impact_rate = ((completed + bookings) / unique_connected * 100) if unique_connected > 0 else 0
@@ -1652,12 +1654,8 @@ def _build_agent_wise_metrics(engagement_df):
             agent_df.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
                     .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
         )
-        connected_agent = (
-            agent_df[agent_df['call_status_norm'] == 'connected'][['patient_id', 'call_date']]
-                .drop_duplicates()
-        )
         outreach = latest_agent['patient_id'].nunique()
-        connected = connected_agent['patient_id'].nunique()
+        connected = latest_agent[latest_agent['call_status_norm'] == 'connected']['patient_id'].nunique()
         not_connected = max(0, outreach - connected)
         connected_pct = _safe_pct(connected, outreach)
         not_connected_pct = _safe_pct(not_connected, outreach)
@@ -1678,19 +1676,19 @@ def _build_agent_wise_metrics(engagement_df):
                 action_df.sort_values(['patient_id', 'call_date', 'priority', 'call_history_id'], ascending=[True, True, True, False])
                          .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
             )
-            latest_connected_action_df = (
-                action_df[action_df['call_status_norm'] == 'connected']
-                    .sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
+            latest_action_df = (
+                action_df.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
                     .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
             )
 
             a_outreach = priority_df['patient_id'].nunique()
-            a_connected = latest_connected_action_df['patient_id'].nunique()
+            a_connected = latest_action_df[latest_action_df['call_status_norm'] == 'connected']['patient_id'].nunique()
             a_not_connected = max(0, a_outreach - a_connected)
-            completed = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'visited']['patient_id'].nunique()
-            bookings = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'booking']['patient_id'].nunique()
-            follow_up = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'follow_up']['patient_id'].nunique()
-            not_interested = latest_connected_action_df[latest_connected_action_df['resolved_bucket'] == 'not_interested']['patient_id'].nunique()
+            connected_priority_df = priority_df[priority_df['call_status_norm'] == 'connected']
+            completed = connected_priority_df[connected_priority_df['resolved_bucket'] == 'visited']['patient_id'].nunique()
+            bookings = connected_priority_df[connected_priority_df['resolved_bucket'] == 'booking']['patient_id'].nunique()
+            follow_up = connected_priority_df[connected_priority_df['resolved_bucket'] == 'follow_up']['patient_id'].nunique()
+            not_interested = connected_priority_df[connected_priority_df['resolved_bucket'] == 'not_interested']['patient_id'].nunique()
             care_impact_rate = _safe_pct(completed + bookings, a_connected)
 
             action_metrics[action_name] = {
