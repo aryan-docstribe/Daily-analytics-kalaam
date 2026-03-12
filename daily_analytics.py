@@ -11,6 +11,7 @@ Generates a comprehensive Excel report with:
 """
 
 import os
+import socket
 import psycopg2
 import pandas as pd
 from collections import Counter
@@ -52,16 +53,44 @@ ACTION_NAME_MAPPING = {
 def get_db_connection():
     """Create and return database connection"""
     try:
+        host = os.getenv('DB_HOST', 'localhost')
+        port = os.getenv('DB_PORT', '5432')
+        connect_timeout = int(os.getenv('DB_CONNECT_TIMEOUT', '10'))
+        sslmode = os.getenv('DB_SSLMODE')
+
+        try:
+            with socket.create_connection((host, int(port)), timeout=connect_timeout):
+                pass
+        except OSError as socket_error:
+            raise ConnectionError(
+                "Database server is not reachable over TCP. "
+                f"host={host}, port={port}, timeout={connect_timeout}s. "
+                "Possible causes: DB IP is not publicly reachable from this machine, "
+                "client IP is not whitelisted, VPN is required, local firewall is blocking, "
+                "or PostgreSQL is not listening on the public interface. "
+                f"Original socket error: {socket_error}"
+            ) from socket_error
+
+        conn_kwargs = {
+            'host': host,
+            'database': os.getenv('DB_NAME'),
+            'user': os.getenv('DB_USER'),
+            'password': os.getenv('DB_PASSWORD'),
+            'port': port,
+            'connect_timeout': connect_timeout,
+        }
+        if sslmode:
+            conn_kwargs['sslmode'] = sslmode
+
         conn = psycopg2.connect(
-            host=os.getenv('DB_HOST', 'localhost'),
-            database=os.getenv('DB_NAME'),
-            user=os.getenv('DB_USER'),
-            password=os.getenv('DB_PASSWORD'),
-            port=os.getenv('DB_PORT', '5432')
+            **conn_kwargs
         )
         return conn
     except Exception as e:
-        print(f"Error connecting to database: {e}")
+        print(
+            f"Error connecting to database "
+            f"(host={host}, port={port}, timeout={connect_timeout}s): {e}"
+        )
         raise
 
 def get_date_input():
@@ -135,6 +164,44 @@ def fetch_daily_prescription_count(start_date, end_date, center_name=None):
     except Exception as e:
         print(f"Error fetching prescription data: {e}")
         raise
+    finally:
+        if conn:
+            conn.close()
+
+def fetch_daily_workflow_prescription_trend(start_date, end_date, center_name=None):
+    """Fetch day-wise workflow prescription buckets for selected IST date range."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        start_datetime = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+        end_datetime = f"{(end_date + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
+        query = """
+            WITH base AS (
+                SELECT
+                    (p.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')::date AS created_date_ist,
+                    LOWER(COALESCE(NULLIF(TRIM(p.form_data->>'workflow_code'), ''), 'unknown')) AS workflow_code
+                FROM public.prescriptions p
+                LEFT JOIN public.centers c
+                    ON c.id = p.center_id
+                WHERE p.created_at >= (
+                    TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+                )
+                  AND p.created_at < (
+                    TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC'
+                )
+                  AND (%s IS NULL OR c.name = %s)
+            )
+            SELECT
+                created_date_ist,
+                COUNT(CASE WHEN workflow_code = 'upload_gynae_obs_workflow' THEN 1 END) AS obs_prescriptions,
+                COUNT(CASE WHEN workflow_code = 'gynae_workflow' THEN 1 END) AS gynaec_prescriptions,
+                COUNT(CASE WHEN workflow_code = 'upload_prescription_workflow' THEN 1 END) AS paediatric_prescriptions,
+                COUNT(CASE WHEN workflow_code IN ('ipd', 'opd', 'ipd_workflow', 'opd_workflow') THEN 1 END) AS other_opd_prescriptions
+            FROM base
+            GROUP BY created_date_ist
+            ORDER BY created_date_ist ASC;
+        """
+        return pd.read_sql(query, conn, params=(start_datetime, end_datetime, center_name, center_name))
     finally:
         if conn:
             conn.close()
@@ -576,35 +643,43 @@ def fetch_daily_ipd_advised_counts(start_date, end_date, center_name=None):
     try:
         conn = get_db_connection()
         query = """
-            WITH opd_base AS (
+            WITH visit_task_flags AS (
                 SELECT
                     pv.id AS visit_id,
-                    (pv.visit_date AT TIME ZONE 'Asia/Kolkata')::date AS visit_date_ist
+                    (pv.visit_date AT TIME ZONE 'Asia/Kolkata')::date AS visit_date_ist,
+                    COUNT(DISTINCT CASE
+                        WHEN va.action_type NOT IN ('ip_admission', 'obstetrics')
+                             AND va.workflow_status <> 'not_advised'
+                        THEN va.action_type
+                        ELSE NULL
+                    END) AS opd_task_type_count,
+                    MAX(CASE
+                        WHEN va.action_type = 'ip_admission'
+                             AND va.workflow_status <> 'not_advised'
+                        THEN 1
+                        ELSE 0
+                    END) AS ipd_advised_flag
                 FROM public.patient_visits pv
                 LEFT JOIN public.prescriptions p
                     ON p.id = pv.prescription_id
                 LEFT JOIN public.centers c
                     ON c.id = p.center_id
+                LEFT JOIN public.visits_actions va
+                    ON va.visit_id = pv.id
                 WHERE (pv.visit_date AT TIME ZONE 'Asia/Kolkata')::date >= %s
                   AND (pv.visit_date AT TIME ZONE 'Asia/Kolkata')::date <= %s
                   AND (%s IS NULL OR c.name = %s)
-            ),
-            ipd_advised AS (
-                SELECT DISTINCT
-                    va.visit_id
-                FROM public.visits_actions va
-                WHERE va.action_type = 'ip_admission'
-                  AND va.workflow_status <> 'not_advised'
+                GROUP BY
+                    pv.id,
+                    (pv.visit_date AT TIME ZONE 'Asia/Kolkata')::date
             )
             SELECT
-                ob.visit_date_ist,
-                COUNT(DISTINCT ob.visit_id) AS opd_count,
-                COUNT(DISTINCT CASE WHEN ia.visit_id IS NOT NULL THEN ob.visit_id END) AS ipd_advised_count
-            FROM opd_base ob
-            LEFT JOIN ipd_advised ia
-                ON ia.visit_id = ob.visit_id
-            GROUP BY ob.visit_date_ist
-            ORDER BY ob.visit_date_ist ASC;
+                vf.visit_date_ist,
+                COALESCE(SUM(vf.opd_task_type_count), 0) AS opd_count,
+                COALESCE(SUM(vf.ipd_advised_flag), 0) AS ipd_advised_count
+            FROM visit_task_flags vf
+            GROUP BY vf.visit_date_ist
+            ORDER BY vf.visit_date_ist ASC;
         """
         return pd.read_sql(query, conn, params=(start_date, end_date, center_name, center_name))
     finally:
@@ -681,6 +756,56 @@ def _pct_int(numerator, denominator):
         return 0
     return int(((numerator / denominator) * 100) + 0.5)
 
+def _normalize_department_for_ipd_trend(value):
+    raw = str(value or "").strip()
+    if not raw or raw.lower() in {"(blank)", "blank", "none", "null", "nan"}:
+        return "Others"
+
+    norm = raw.lower()
+    for token in [".", ",", "&", "-", "_", "(", ")", "/"]:
+        norm = norm.replace(token, " ")
+    norm = " ".join(norm.split())
+
+    if "obstetric" in norm or "gynaec" in norm or "gynae" in norm:
+        return "Obstetrics & Gynaecology"
+    if "ortho" in norm:
+        return "Orthopaedics"
+    if "endocr" in norm:
+        return "Endocrinology"
+    if "uro" in norm:
+        return "Urology"
+    if "ent" in norm or "oto rhino" in norm or "laryngo" in norm:
+        return "ENT"
+    if "neuro surgery" in norm or "neurosurgery" in norm:
+        return "Neurosurgery"
+    if "neuro" in norm:
+        return "Neurology"
+    if "ophthal" in norm or "eye" in norm:
+        return "Ophthalmology"
+    if "derma" in norm or "skin" in norm:
+        return "Dermatology"
+    if "dental" in norm:
+        return "Dental"
+    if "ctvs" in norm:
+        return "CTVS"
+    if "nephro" in norm:
+        return "Nephrology"
+    if "onco" in norm:
+        return "Oncology"
+    if "pediatric" in norm or "paediatric" in norm or "child" in norm:
+        return "Pediatrics"
+    if "gastro" in norm:
+        return "Gastroenterology"
+    if "surgery" in norm:
+        return "General Surgery"
+    if "medicine" in norm:
+        return "Medicine"
+    if "psychi" in norm:
+        return "Others"
+    if "consultant" in norm or "multi specialty" in norm or "excellence" in norm:
+        return "Others"
+    return "Others"
+
 def _normalize_call_status(value):
     v = str(value or "").strip().lower()
     if v in {"connected", "connect", "connectec"}:
@@ -712,11 +837,12 @@ def _resolve_engagement_bucket(call_reason, workflow_status, workflow_secondary_
     # Connected calls with non-final reasons are operationally follow-up.
     return "follow_up"
 
-def fetch_patient_engagement_data(start_date, end_date, center_name=None):
+def fetch_patient_engagement_data(start_date, end_date, center_name=None, user_emails=None):
     """Fetch patient engagement metrics"""
     conn = None
     try:
         conn = get_db_connection()
+        normalized_user_emails = [str(email).strip().lower() for email in (user_emails or []) if str(email).strip()]
         
         # Fetch call history data
         query = """
@@ -725,6 +851,7 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None):
             ch.patient_id,
             ch.created_by_id,
             u.first_name         AS agent_first_name,
+            u.email              AS agent_email,
             ch.created_at::date  AS call_date,
             ch.call_status,
             ch.call_reason,          
@@ -764,6 +891,10 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None):
         
         WHERE (ch.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s
           AND (%s IS NULL OR c.name = %s)
+          AND (
+                COALESCE(array_length(%s::text[], 1), 0) = 0
+                OR LOWER(COALESCE(u.email, '')) = ANY(%s::text[])
+          )
         
         ORDER BY
             ch.patient_id,
@@ -771,7 +902,11 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None):
             sa.action_id
         """
         
-        df = pd.read_sql(query, conn, params=(start_date, end_date, center_name, center_name))
+        df = pd.read_sql(
+            query,
+            conn,
+            params=(start_date, end_date, center_name, center_name, normalized_user_emails, normalized_user_emails)
+        )
         
         # Fetch pending opportunities
         pending_query = """
@@ -783,6 +918,8 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None):
             va.follow_up_date,
             va.created_at
         FROM public.visits_actions va
+        LEFT JOIN public.users u
+            ON u.id = va.agent_id
         LEFT JOIN public.patient_visits pv
             ON pv.id = va.visit_id
         LEFT JOIN public.prescriptions pr
@@ -790,9 +927,17 @@ def fetch_patient_engagement_data(start_date, end_date, center_name=None):
         LEFT JOIN public.centers c
             ON c.id = pr.center_id
         WHERE (%s IS NULL OR c.name = %s)
+          AND (
+                COALESCE(array_length(%s::text[], 1), 0) = 0
+                OR LOWER(COALESCE(u.email, '')) = ANY(%s::text[])
+          )
         """
         
-        pending_df = pd.read_sql(pending_query, conn, params=(center_name, center_name))
+        pending_df = pd.read_sql(
+            pending_query,
+            conn,
+            params=(center_name, center_name, normalized_user_emails, normalized_user_emails)
+        )
         
         return df, pending_df
         
@@ -1059,6 +1204,100 @@ def create_prescription_trend_sheet(wb, df, start_date, end_date):
     ws.add_chart(chart, "D3")
     
     print("Sheet 1: Prescription Trend created")
+
+def create_workflow_prescription_trend_sheet(wb, df):
+    """Create day-wise workflow bucket trend sheet with graph."""
+    ws = wb.create_sheet("Workflow Rx Trend", 1)
+    ws.merge_cells('A1:G1')
+    ws['A1'] = "Daily Workflow Prescription Trend"
+    apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+
+    headers = [
+        'Date',
+        'Obs Prescriptions',
+        'Gynaec Prescriptions',
+        'Paediatric Prescriptions',
+        'Other OPD Prescriptions',
+        'Total Prescriptions',
+        'Total Label'
+    ]
+    for i, h in enumerate(headers, start=1):
+        c = ws.cell(row=3, column=i, value=h)
+        apply_cell_style(c, bg_color=COLORS['light_blue_2'], bold=True, align_h='center')
+
+    if df.empty:
+        ws['A4'] = 'No data available for selected date range'
+        apply_cell_style(ws['A4'], align_h='left')
+        ws.column_dimensions['A'].width = 40
+        return
+
+    tdf = df.copy()
+    tdf['created_date_ist'] = pd.to_datetime(tdf['created_date_ist'])
+    for col in ['obs_prescriptions', 'gynaec_prescriptions', 'paediatric_prescriptions', 'other_opd_prescriptions']:
+        tdf[col] = pd.to_numeric(tdf[col], errors='coerce').fillna(0).astype(int)
+    tdf['total_prescriptions'] = (
+        tdf['obs_prescriptions']
+        + tdf['gynaec_prescriptions']
+        + tdf['paediatric_prescriptions']
+        + tdf['other_opd_prescriptions']
+    )
+
+    row = 4
+    for _, r in tdf.iterrows():
+        ws[f'A{row}'] = r['created_date_ist'].strftime('%d-%b')
+        ws[f'B{row}'] = int(r['obs_prescriptions'])
+        ws[f'C{row}'] = int(r['gynaec_prescriptions'])
+        ws[f'D{row}'] = int(r['paediatric_prescriptions'])
+        ws[f'E{row}'] = int(r['other_opd_prescriptions'])
+        ws[f'F{row}'] = int(r['total_prescriptions'])
+        ws[f'G{row}'] = f"{int(r['total_prescriptions'])}"
+        for col in ['A', 'B', 'C', 'D', 'E', 'F', 'G']:
+            apply_cell_style(ws[f'{col}{row}'], align_h='center')
+        row += 1
+
+    ws.column_dimensions['A'].width = 12
+    ws.column_dimensions['B'].width = 18
+    ws.column_dimensions['C'].width = 20
+    ws.column_dimensions['D'].width = 22
+    ws.column_dimensions['E'].width = 22
+    ws.column_dimensions['F'].width = 18
+    ws.column_dimensions['G'].width = 12
+
+    bar = BarChart()
+    bar.type = "col"
+    bar.style = 10
+    bar.title = None
+    bar.y_axis.title = "Prescriptions"
+    bar.height = 9
+    bar.width = 22
+
+    data = Reference(ws, min_col=2, min_row=3, max_col=5, max_row=row - 1)
+    cats = Reference(ws, min_col=1, min_row=4, max_row=row - 1)
+    bar.add_data(data, titles_from_data=True)
+    bar.set_categories(cats)
+
+    if len(bar.series) > 0:
+        bar.series[0].graphicalProperties.solidFill = "4F81BD"
+    if len(bar.series) > 1:
+        bar.series[1].graphicalProperties.solidFill = "C0504D"
+    if len(bar.series) > 2:
+        bar.series[2].graphicalProperties.solidFill = "9BBB59"
+    if len(bar.series) > 3:
+        bar.series[3].graphicalProperties.solidFill = "8064A2"
+
+    line = LineChart()
+    line.y_axis.title = "Total"
+    line.y_axis.axId = 200
+    line.y_axis.crosses = "max"
+    line_data = Reference(ws, min_col=6, min_row=3, max_col=6, max_row=row - 1)
+    line.add_data(line_data, titles_from_data=True)
+    line.set_categories(cats)
+    if line.series:
+        line.series[0].graphicalProperties.solidFill = "ED7D31"
+        line.series[0].graphicalProperties.line.solidFill = "ED7D31"
+
+    bar += line
+    ws.add_chart(bar, "I3")
 
 def create_opportunities_sheet(wb, df, end_date, total_prescriptions):
     """Create Sheet 2: Opportunities Captured (using total_prescriptions)"""
@@ -2026,6 +2265,20 @@ def create_department_ipd_advised_trend_sheet(wb, dept_df):
         return
 
     ddf = dept_df.copy()
+    ddf['department'] = ddf['department'].apply(_normalize_department_for_ipd_trend)
+    ddf = ddf.groupby('department', as_index=False).agg(
+        opd_count=('opd_count', 'sum'),
+        ipd_advised_count=('ipd_advised_count', 'sum')
+    )
+    dept_order = [
+        'Gastroenterology', 'Cardiology', 'Obstetrics & Gynaecology', 'Orthopaedics',
+        'Endocrinology', 'General Surgery', 'Urology', 'ENT', 'Neurology',
+        'Medicine', 'Ophthalmology', 'Dermatology', 'Neurosurgery', 'Dental',
+        'CTVS', 'Nephrology', 'Oncology', 'Others'
+    ]
+    ddf['department'] = pd.Categorical(ddf['department'], categories=dept_order, ordered=True)
+    ddf = ddf.sort_values(['department']).reset_index(drop=True)
+    ddf['department'] = ddf['department'].astype(str)
     ddf['ipd_advised_pct'] = ddf.apply(
         lambda r: round((r['ipd_advised_count'] * 100.0 / r['opd_count']), 2) if r['opd_count'] else 0.0,
         axis=1
@@ -2174,7 +2427,9 @@ def main():
         print("1. Fetching prescription trend data (MTD)...")
         mtd_start_date = start_date.replace(day=1)
         prescription_df = fetch_daily_prescription_count(mtd_start_date, end_date, center_name)
+        workflow_trend_df = fetch_daily_workflow_prescription_trend(start_date, end_date, center_name)
         print(f"   Found {len(prescription_df)} days of prescription data (from {mtd_start_date.strftime('%d-%b')})")
+        print(f"   Found {len(workflow_trend_df)} days of workflow trend data")
         
         # 2. Fetch Opportunities Count
         print("\n2. Fetching opportunities data...")
@@ -2189,7 +2444,20 @@ def main():
         # 3. Fetch Patient Engagement Data
         print("\n3. Fetching patient engagement data...")
         engagement_df, pending_df = fetch_patient_engagement_data(start_date, end_date, center_name)
+        combined_patient_engagement_emails = [
+            'chary@kalaam.com',
+            'mounica@kalaam.com',
+            'sravan@kalaam.com',
+            'poornima@kalaam.com',
+        ]
+        combined_engagement_df, combined_pending_df = fetch_patient_engagement_data(
+            start_date,
+            end_date,
+            center_name,
+            user_emails=combined_patient_engagement_emails
+        )
         print(f"   Found {len(engagement_df)} engagement records")
+        print(f"   Found {len(combined_engagement_df)} engagement records for selected combined users")
 
         print("\n4. Fetching IPD advised daily counts...")
         ipd_daily_df = fetch_daily_ipd_advised_counts(start_date, end_date, center_name)
@@ -2204,6 +2472,9 @@ def main():
         metrics, action_metrics, connected_pct, not_connected_pct, action_names = calculate_patient_engagement_metrics(
             engagement_df, pending_df, start_date, end_date
         )
+        combined_metrics, combined_action_metrics, combined_connected_pct, combined_not_connected_pct, combined_action_names = calculate_patient_engagement_metrics(
+            combined_engagement_df, combined_pending_df, start_date, end_date
+        )
         print("   Metrics calculated")
         
         # Create Excel Workbook
@@ -2216,6 +2487,7 @@ def main():
         
         # Create sheets
         create_prescription_trend_sheet(wb, prescription_df, mtd_start_date, end_date)
+        create_workflow_prescription_trend_sheet(wb, workflow_trend_df)
         create_generic_distribution_sheet(
             wb,
             "Department Trend",
@@ -2228,6 +2500,17 @@ def main():
         create_opportunities_sheet(wb, opportunities_df, end_date, total_prescriptions)
         create_opportunities_captured_detail_sheet(wb, opportunities_detail_df, end_date, total_prescriptions)
         create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, not_connected_pct, end_date, action_names)
+        create_patient_engagement_sheet(
+            wb,
+            combined_metrics,
+            combined_action_metrics,
+            combined_connected_pct,
+            combined_not_connected_pct,
+            end_date,
+            combined_action_names,
+            sheet_name="Patient Engagement Combined",
+            title_prefix="Patient Engagement Performance"
+        )
         create_patient_engagement_sheet(
             wb,
             metrics,

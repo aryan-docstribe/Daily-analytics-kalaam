@@ -760,6 +760,58 @@ def create_opportunities_captured_sheet(wb, end_date, detail_rows, uploader_rows
     ws.column_dimensions["F"].width = 14
 
 
+def create_daily_upload_trend_sheet(wb, start_date, end_date, uploader_rows):
+    ws = wb.create_sheet("Daily Upload Trend")
+    ws.merge_cells("A1:D1")
+    ws["A1"] = f"Prescription Upload Trend (Day-wise) - {start_date.strftime('%d %b')} to {end_date.strftime('%d %b')}"
+    style_cell(ws["A1"], fill=COLORS["dark_blue"], bold=True, font_color=COLORS["white"])
+    style_cell(ws["B1"], fill=COLORS["dark_blue"], bold=True, font_color=COLORS["white"])
+    style_cell(ws["C1"], fill=COLORS["dark_blue"], bold=True, font_color=COLORS["white"])
+    style_cell(ws["D1"], fill=COLORS["dark_blue"], bold=True, font_color=COLORS["white"])
+
+    headers = ["Date", "Obs Prescription Count", "Gynae Prescription Count", "Total Prescriptions"]
+    for i, h in enumerate(headers, 1):
+        ws.cell(row=2, column=i, value=h)
+        style_cell(ws.cell(row=2, column=i), fill=COLORS["header_blue"], bold=True)
+
+    # Day-wise unique prescription counts using upload workflow_code from prescriptions.form_data.
+    # Mapping per requirement:
+    # - upload_gynae_obs_workflow -> Obs
+    # - upload_prescription_workflow -> Gynae
+    day_map = defaultdict(lambda: {"obs": set(), "gynae": set()})
+    for row in uploader_rows:
+        prescription_id = row[0]
+        workflow_code = str(row[10] or "").strip().lower()
+        created_at_ist = row[15]
+        if not created_at_ist:
+            continue
+        day_key = created_at_ist.date()
+
+        if workflow_code == "upload_gynae_obs_workflow":
+            day_map[day_key]["obs"].add(prescription_id)
+        elif workflow_code == "upload_prescription_workflow":
+            day_map[day_key]["gynae"].add(prescription_id)
+
+    row = 3
+    current = start_date
+    while current <= end_date:
+        obs_count = len(day_map[current]["obs"])
+        gynae_count = len(day_map[current]["gynae"])
+
+        ws.cell(row=row, column=1, value=current.strftime("%d-%m-%Y"))
+        ws.cell(row=row, column=2, value=obs_count)
+        total_count = obs_count + gynae_count
+        ws.cell(row=row, column=3, value=gynae_count)
+        ws.cell(row=row, column=4, value=total_count)
+        for col in range(1, 5):
+            style_cell(ws.cell(row=row, column=col), fill=COLORS["gray"])
+        row += 1
+        current += timedelta(days=1)
+
+    ws.column_dimensions["A"].width = 16
+    ws.column_dimensions["B"].width = 24
+    ws.column_dimensions["C"].width = 24
+    ws.column_dimensions["D"].width = 20
 def main():
     start_date, end_date, center_name = ask_inputs()
     conn = get_db_connection()
@@ -774,6 +826,7 @@ def main():
     create_opportunities_sheet(wb, end_date, detail_rows, uploader_rows)
     create_opportunities_captured_sheet(wb, end_date, detail_rows, uploader_rows)
     create_agent_wise_sheet(wb, end_date, uploader_rows)
+    create_daily_upload_trend_sheet(wb, start_date, end_date, uploader_rows)
 
     out = f"Uploader_Department_Opportunities_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}.xlsx"
     wb.save(out)
@@ -786,3 +839,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+

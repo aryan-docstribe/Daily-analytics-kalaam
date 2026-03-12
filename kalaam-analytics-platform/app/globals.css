@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --bg-soft: #f3f7ff;
+  --text-main: #102949;
+  --card-border: rgba(148, 163, 184, 0.28);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: var(--font-manrope), "Segoe UI", sans-serif;
+  color: var(--text-main);
+  background: linear-gradient(180deg, #f8fbff 0%, var(--bg-soft) 100%);
+}
+
+::selection {
+  background: #bfdbfe;
+  color: #0f2d56;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: #e7eef9;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #9bb7de;
+  border-radius: 999px;
+  border: 2px solid #e7eef9;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #7ea2d2;
+}
