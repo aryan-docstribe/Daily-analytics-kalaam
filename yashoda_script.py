@@ -454,101 +454,105 @@ def create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, 
         ws.column_dimensions[col].width = width
 
 
-def create_counsellor_wise_sheet(wb, metrics_by_agent, start_date, end_date, level):
-    ws = wb.create_sheet("Counsellor Wise")
-    agents = list(metrics_by_agent.keys())
-    total_cols = max(5, 1 + (len(agents) * 3))
+def build_counsellor_arf_rows(metrics_by_agent):
+    rows = []
+    for agent in sorted(metrics_by_agent.keys()):
+        for action in ARF_ACTIONS:
+            action_metrics = metrics_by_agent[agent]["actions"][action]
+            if action_metrics["outreach"] <= 0:
+                continue
+            rows.append(
+                {
+                    "Counsellor": agent,
+                    "Action": action,
+                    "Outreach": action_metrics["outreach"],
+                    "Connected": action_metrics["connected"],
+                    "Connected %": f"{action_metrics['connected_pct']}%",
+                    "Not Connected": action_metrics["not_connected"],
+                    "Not Connected %": f"{action_metrics['not_connected_pct']}%",
+                    "Completed": action_metrics["completed"],
+                    "Bookings": action_metrics["bookings"],
+                    "Follow Up": action_metrics["follow_up"],
+                    "Not Interested": action_metrics["not_interested"],
+                    "Care Impact Rate": f"{action_metrics['care_impact_rate']}%",
+                }
+            )
+    return rows
 
-    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
-    ws["A1"] = f"Patient Engagement Performance (counsellor-wise) ({start_date.strftime('%d %b')} - {end_date.strftime('%d %b')}) - {level}"
+
+def create_counsellor_wise_sheet(wb, metrics_by_agent, start_date, end_date, level):
+    ws = wb.create_sheet(f"Counsellor Wise {level}")
+    headers = [
+        "Counsellor",
+        "Action",
+        "Outreach",
+        "Connected",
+        "Connected %",
+        "Not Connected",
+        "Not Connected %",
+        "Completed",
+        "Bookings",
+        "Follow Up",
+        "Not Interested",
+        "Care Impact Rate",
+    ]
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+    ws["A1"] = (
+        f"Patient Engagement Performance (counsellor-wise) "
+        f"({start_date.strftime('%d %b')} - {end_date.strftime('%d %b')}) - {level}"
+    )
     apply_cell_style(ws["A1"], bg_color=COLORS["dark_blue"], font_color=COLORS["white"], bold=True, align_h="center")
 
-    if not agents:
+    for col_idx, header in enumerate(headers, start=1):
+        cell = ws.cell(row=2, column=col_idx, value=header)
+        apply_cell_style(cell, bg_color=COLORS["dark_blue"], font_color=COLORS["white"], bold=True, align_h="center")
+
+    rows = build_counsellor_arf_rows(metrics_by_agent)
+    if not rows:
         ws["A3"] = "No counsellor data found for selected filters."
         apply_cell_style(ws["A3"], align_h="left")
-        ws.column_dimensions["A"].width = 80
-        return
+    else:
+        for row_idx, record in enumerate(rows, start=3):
+            for col_idx, header in enumerate(headers, start=1):
+                value = record[header]
+                cell = ws.cell(row=row_idx, column=col_idx, value=value)
+                bg_color = None
+                font_color = COLORS["black"]
+                bold = False
 
-    ws["A2"] = "Counsellor"
-    apply_cell_style(ws["A2"], bg_color=COLORS["dark_blue"], font_color=COLORS["white"], bold=True, align_h="center")
-    col = 2
-    for agent in agents:
-        ws.merge_cells(start_row=2, start_column=col, end_row=2, end_column=col + 2)
-        ws.cell(row=2, column=col, value=agent)
-        apply_cell_style(ws.cell(row=2, column=col), bg_color=COLORS["dark_blue"], font_color=COLORS["white"], bold=True, align_h="center")
-        apply_cell_style(ws.cell(row=2, column=col + 1), bg_color=COLORS["dark_blue"])
-        apply_cell_style(ws.cell(row=2, column=col + 2), bg_color=COLORS["dark_blue"])
-        col += 3
+                if header in {"Connected", "Connected %"}:
+                    bg_color = COLORS["light_blue_2"]
+                elif header in {"Not Connected", "Not Connected %"}:
+                    bg_color = COLORS["peach"]
+                elif header in {"Completed", "Bookings"}:
+                    bg_color = COLORS["light_green"]
+                elif header == "Care Impact Rate":
+                    bg_color = COLORS["green"]
+                    font_color = COLORS["white"]
+                    bold = True
+                elif header == "Not Interested":
+                    bg_color = COLORS["red"]
+                    font_color = COLORS["white"]
 
-    summary_rows = [
-        ("Unique Patients Outreached", None, "outreach", False),
-        ("Unique Patients Educated\n(Connected)", COLORS["light_blue_2"], "connected", True),
-        ("Not Connected", COLORS["peach"], "not_connected", True),
-    ]
-    row = 3
-    for label, color, key, with_pct in summary_rows:
-        ws.cell(row=row, column=1, value=label)
-        apply_cell_style(ws.cell(row=row, column=1), bg_color=color, bold=True, align_h="center")
-        col = 2
-        for agent in agents:
-            ws.merge_cells(start_row=row, start_column=col, end_row=row, end_column=col + 2)
-            value = metrics_by_agent[agent][key]
-            if with_pct:
-                pct_key = "connected_pct" if key == "connected" else "not_connected_pct"
-                display = f"{value} ({metrics_by_agent[agent][pct_key]}%)"
-            else:
-                display = value
-            ws.cell(row=row, column=col, value=display)
-            apply_cell_style(ws.cell(row=row, column=col), bg_color=color, bold=True, align_h="center")
-            apply_cell_style(ws.cell(row=row, column=col + 1), bg_color=color)
-            apply_cell_style(ws.cell(row=row, column=col + 2), bg_color=color)
-            col += 3
-        row += 1
+                apply_cell_style(cell, bg_color=bg_color, font_color=font_color, bold=bold, align_h="center")
 
-    ws["A6"] = "Action Type"
-    apply_cell_style(ws["A6"], bg_color=COLORS["dark_blue"], font_color=COLORS["white"], bold=True, align_h="center")
-    col = 2
-    for _agent in agents:
-        for action in ARF_ACTIONS:
-            ws.cell(row=6, column=col, value=action)
-            apply_cell_style(ws.cell(row=6, column=col), bg_color=COLORS["dark_blue"], font_color=COLORS["white"], bold=True, align_h="center")
-            col += 1
-
-    action_rows = [
-        ("Unique Patients Outreached", "outreach", None, False),
-        ("Unique Patients Educated\n(Connected)", "connected", COLORS["light_blue_2"], True),
-        ("Not Connected", "not_connected", COLORS["peach"], True),
-        ("Completed", "completed", COLORS["light_green"], False),
-        ("Bookings", "bookings", COLORS["light_green"], False),
-        ("Care Impact Rate", "care_impact_rate", COLORS["green"], True),
-        ("Follow Up", "follow_up", COLORS["light_blue_2"], False),
-        ("Not Interested", "not_interested", COLORS["red"], False),
-    ]
-
-    row = 7
-    for label, key, color, with_pct in action_rows:
-        ws.cell(row=row, column=1, value=label)
-        font_color = COLORS["white"] if key in {"care_impact_rate", "not_interested"} else COLORS["black"]
-        apply_cell_style(ws.cell(row=row, column=1), bg_color=color, font_color=font_color, bold=True, align_h="center")
-        col = 2
-        for agent in agents:
-            for action in ARF_ACTIONS:
-                value = metrics_by_agent[agent]["actions"][action][key]
-                if with_pct and key in {"connected", "not_connected"}:
-                    pct_key = "connected_pct" if key == "connected" else "not_connected_pct"
-                    display = f"{value} ({metrics_by_agent[agent]['actions'][action][pct_key]}%)"
-                elif with_pct and key == "care_impact_rate":
-                    display = f"{value}%"
-                else:
-                    display = value
-                ws.cell(row=row, column=col, value=display)
-                apply_cell_style(ws.cell(row=row, column=col), bg_color=color, font_color=font_color, bold=with_pct and key == "care_impact_rate", align_h="center")
-                col += 1
-        row += 1
-
-    ws.column_dimensions["A"].width = 30
-    for col_idx in range(2, total_cols + 1):
-        ws.column_dimensions[get_column_letter(col_idx)].width = 15
+    widths = {
+        "A": 28,
+        "B": 18,
+        "C": 12,
+        "D": 12,
+        "E": 14,
+        "F": 15,
+        "G": 17,
+        "H": 12,
+        "I": 12,
+        "J": 12,
+        "K": 15,
+        "L": 16,
+    }
+    for col_letter, width in widths.items():
+        ws.column_dimensions[col_letter].width = width
 
 
 def prompt_inputs():
@@ -566,13 +570,7 @@ def prompt_inputs():
             break
         print("Invalid end date. Use DD-MM-YYYY and keep it >= start date.")
 
-    while True:
-        level = input("Select level (L1/L2): ").strip().upper()
-        if level in {"L1", "L2"}:
-            break
-        print("Invalid level. Enter L1 or L2.")
-
-    return start_date.date(), end_date.date(), level
+    return start_date.date(), end_date.date()
 
 
 def main():
@@ -580,19 +578,23 @@ def main():
     print("YASHODA PATIENT ENGAGEMENT REPORT".center(90))
     print("=" * 90 + "\n")
 
-    start_date, end_date, level = prompt_inputs()
+    start_date, end_date = prompt_inputs()
 
-    print(f"Fetching data for {level} from {start_date.strftime('%d-%m-%Y')} to {end_date.strftime('%d-%m-%Y')}...")
-    engagement_df = fetch_filtered_engagement_data(start_date, end_date, level)
-    print(f"Fetched {len(engagement_df)} mapped engagement rows")
+    print(f"Fetching data from {start_date.strftime('%d-%m-%Y')} to {end_date.strftime('%d-%m-%Y')}...")
+    engagement_df_l2 = fetch_filtered_engagement_data(start_date, end_date, "L2")
+    engagement_df_l1 = fetch_filtered_engagement_data(start_date, end_date, "L1")
+    print(f"Fetched {len(engagement_df_l2)} mapped engagement rows for L2")
+    print(f"Fetched {len(engagement_df_l1)} mapped engagement rows for L1")
 
-    metrics, action_metrics, connected_pct, not_connected_pct = calculate_overall_metrics(engagement_df)
-    counsellor_metrics = build_counsellor_metrics(engagement_df)
+    metrics_l2, action_metrics_l2, connected_pct_l2, not_connected_pct_l2 = calculate_overall_metrics(engagement_df_l2)
+    counsellor_metrics_l2 = build_counsellor_metrics(engagement_df_l2)
+    counsellor_metrics_l1 = build_counsellor_metrics(engagement_df_l1)
 
     wb = Workbook()
     wb.remove(wb.active)
-    create_patient_engagement_sheet(wb, metrics, action_metrics, connected_pct, not_connected_pct, end_date, level)
-    create_counsellor_wise_sheet(wb, counsellor_metrics, start_date, end_date, level)
+    create_patient_engagement_sheet(wb, metrics_l2, action_metrics_l2, connected_pct_l2, not_connected_pct_l2, end_date, "L2")
+    create_counsellor_wise_sheet(wb, counsellor_metrics_l2, start_date, end_date, "L2")
+    create_counsellor_wise_sheet(wb, counsellor_metrics_l1, start_date, end_date, "L1")
 
     reports_dir = "reports"
     if not os.path.exists(reports_dir):
@@ -601,7 +603,7 @@ def main():
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = os.path.join(
         reports_dir,
-        f"Yashoda_Patient_Engagement_{level}_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}_{timestamp}.xlsx",
+        f"Yashoda_Patient_Engagement_L1_L2_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}_{timestamp}.xlsx",
     )
     wb.save(filename)
 

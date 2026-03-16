@@ -1,0 +1,221 @@
+{\rtf1\ansi\deff0{\fonttbl{\f0 Calibri;}}\fs22 # Automated Analytics Reporting & WhatsApp Distribution System\par
+\par
+## 1. Document Info\par
+- Project: Automated Analytics Reporting System\par
+- Version: 1.0\par
+- Owner: Internal Automation / Analytics Team\par
+- Purpose: End-to-end operational and technical documentation for report generation, approval, and WhatsApp delivery.\par
+\par
+## 2. Executive Summary\par
+This system automates daily analytics reporting. It generates reports from backend data, converts outputs into image format, sends them for review, and distributes only approved reports to WhatsApp groups.  \par
+Core focus: reliability, low cost, and maintainability.\par
+\par
+## 3. Objectives\par
+1. Eliminate manual report preparation.\par
+2. Prevent distribution of incorrect reports.\par
+3. Deliver approved reports reliably to operational groups.\par
+4. Support review and approval before sending.\par
+5. Keep monthly infrastructure cost low.\par
+\par
+## 4. High-Level Workflow\par
+```text\par
+Daily Scheduler (10:00 PM IST)\par
+        ->\par
+Run Python Analytics Script\par
+        ->\par
+Generate Excel Report\par
+        ->\par
+Convert Sheets to Images\par
+        ->\par
+Send Preview to Reviewer\par
+        ->\par
+Approval Decision\par
+        -> Approved: Send to WhatsApp Groups\par
+        -> Rejected: Stop Workflow + Alert\par
+```\par
+\par
+## 5. System Architecture\par
+\par
+### 5.1 Orchestration Layer (n8n)\par
+- Schedule workflow runs.\par
+- Execute Python scripts.\par
+- Handle approval/rejection gate.\par
+- Trigger WhatsApp distribution.\par
+\par
+### 5.2 Analytics Layer (Python)\par
+- Fetch data from source DB.\par
+- Compute metrics and KPIs.\par
+- Generate Excel report.\par
+- Convert sheets to image files.\par
+\par
+### 5.3 Messaging Layer (Node.js WhatsApp Service)\par
+- Maintain WhatsApp Web session.\par
+- Expose API endpoint for image sending.\par
+- Send image files to configured WhatsApp groups.\par
+\par
+### 5.4 Infrastructure Layer\par
+- Ubuntu VPS (recommended)\par
+- Python runtime\par
+- Node.js runtime\par
+- n8n service\par
+\par
+## 6. Recommended Infrastructure\par
+- CPU: 1 vCPU\par
+- RAM: 2 GB\par
+- Storage: 20-40 GB SSD\par
+- OS: Ubuntu LTS\par
+- Network: Stable internet + basic firewall\par
+\par
+## 7. Project Layout (Example)\par
+```text\par
+automation-system/\par
+|\par
+|-- python/\par
+|   `-- run_report.py\par
+|\par
+|-- reports/\par
+|   `-- Counsellor_Attempts.xlsx\par
+|\par
+|-- images/\par
+|   |-- arf_l1.png\par
+|   |-- arf_l2.png\par
+|   `-- arf_summary.png\par
+|\par
+|-- whatsapp/\par
+|   `-- whatsapp-server.js\par
+|\par
+`-- workflows/\par
+    `-- n8n-workflow.json\par
+```\par
+\par
+## 8. Workflow Steps\par
+\par
+### Step 1: Scheduler\par
+- Cron: `0 22 * * *`\par
+- Timezone: `Asia/Kolkata`\par
+- Run time: Daily at 10:00 PM IST\par
+\par
+### Step 2: Run Analytics Script\par
+- Command: `python3 /automation/python/run_report.py`\par
+- Output: Excel + PNG images\par
+\par
+### Step 3: Load Images\par
+- Path: `/automation/images/*.png`\par
+- Validate files exist before next step.\par
+\par
+### Step 4: Preview\par
+- Send preview via Telegram / Email / Dashboard.\par
+- Reviewer checks accuracy before approval.\par
+\par
+### Step 5: Approval Gate\par
+- Endpoints:\par
+  - `/approve-report`\par
+  - `/reject-report`\par
+\par
+### Step 6: Decision Routing\par
+- `approved == true` -> continue distribution.\par
+- Otherwise -> stop run and notify team.\par
+\par
+### Step 7: WhatsApp Distribution\par
+- API request:\par
+  - `POST http://localhost:3000/send`\par
+- Payload:\par
+```json\par
+\{\par
+  "group": "GROUP_ID",\par
+  "image": "/automation/images/arf_l1.png"\par
+\}\par
+```\par
+- Send multiple images sequentially to preserve order.\par
+\par
+## 9. Approval Flow\par
+```text\par
+Report Generated\par
+    ->\par
+Preview Sent to Reviewer\par
+    ->\par
+Reviewer Validates Data\par
+    ->\par
+Approve / Reject\par
+    ->\par
+Approved: Send to WhatsApp Groups\par
+Rejected: Stop + Alert\par
+```\par
+\par
+## 10. Manual Trigger\par
+- Webhook example: `https://server-domain/webhook/run-report`\par
+- Use cases:\par
+  - Re-run after data correction\par
+  - On-demand execution from mobile\par
+\par
+## 11. Validation & Error Handling\par
+- Example check:\par
+```python\par
+if total_attempts < 50:\par
+    raise Exception("Data validation failed")\par
+```\par
+- Recommended safeguards:\par
+  - Null/missing data checks\par
+  - Empty report detection\par
+  - Image generation success check\par
+  - Retry with backoff for transient failures\par
+\par
+## 12. Security Best Practices\par
+- Use dedicated WhatsApp number.\par
+- Restrict webhook and approval endpoints.\par
+- Store credentials in environment variables.\par
+- Enforce SSH key login for server access.\par
+- Enable logging and monitoring.\par
+\par
+## 13. Deployment Options\par
+\par
+### Local\par
+- Cost: `INR 0`\par
+- Constraint: system must stay online continuously\par
+- Suitable for development/testing\par
+\par
+### Cloud VPS (Recommended)\par
+- Spec: Ubuntu + 2 GB RAM\par
+- Cost: `INR 400-600/month` (approx)\par
+- Benefits: 24/7 uptime, reliable scheduling, remote access\par
+\par
+## 14. Operational Cost\par
+| Component | Estimated Cost |\par
+|---|---|\par
+| n8n | Free |\par
+| Python analytics | Free |\par
+| WhatsApp service | Free |\par
+| VPS hosting | INR 400-600/month |\par
+\par
+Total estimated monthly cost: `INR 400-600`\par
+\par
+## 15. Operations Runbook\par
+\par
+### Daily\par
+- Verify workflow triggered at 10:00 PM IST.\par
+- Confirm preview message received.\par
+- Approve/reject within defined SLA.\par
+\par
+### Weekly\par
+- Check WhatsApp session health.\par
+- Review failed runs and retries.\par
+- Rotate/clean logs and old images.\par
+\par
+### Incident Response\par
+1. Identify failed step (script, image generation, approval, send).\par
+2. Fix root issue.\par
+3. Re-run using manual webhook.\par
+4. Confirm report delivered to all groups.\par
+5. Log RCA and preventive action.\par
+\par
+## 16. Future Enhancements\par
+- Web-based approval dashboard\par
+- Unified report/image gallery\par
+- Automated anomaly detection\par
+- Slack/Telegram fallback alerting\par
+- Smart multi-group routing rules\par
+\par
+## 17. Conclusion\par
+This automation system provides a practical, low-cost, and scalable process to generate, validate, and distribute analytics reports with controlled approvals. It reduces manual effort, improves reliability, and is ready for future expansion.\par
+\par
+}

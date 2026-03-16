@@ -34,6 +34,13 @@ COLORS = {
     'gray': 'D9D9D9'
 }
 
+L2_USER_IDS = {
+    '5oyms7zoVub9ItIp24O02Br3KLk2',
+    'DiO4ADDVHQNMvk6J7qBsMbte9293',
+    'jvx0QCUiE2PEdBCrgspc8ofhim83',
+    't9PhlPUuLlP2MlVO0PbH7hKNCQq1',
+}
+
 def get_db_connection():
     return psycopg2.connect(
         host=os.getenv('DB_HOST'),
@@ -142,13 +149,11 @@ def _safe_pct(numerator, denominator):
 def _normalize_action_name_for_arf(action_name):
     v = str(action_name or "").strip().lower().replace("-", "_").replace(" ", "_")
     mapping = {
-        "ip_admission": "Admission",
-        "admission": "Admission",
-        "admissions": "Admission",
-        "radiology_test": "Radiology",
-        "radiology": "Radiology",
-        "follow_up": "Follow Up",
-        "followup": "Follow Up",
+        "radiology_test": "Radiology_Test",
+        "radiology": "Radiology_Test",
+        "lab_test": "Lab_Test",
+        "lab_tests": "Lab_Test",
+        "lab": "Lab_Test",
     }
     return mapping.get(v, str(action_name or "").strip().title())
 
@@ -242,182 +247,162 @@ def build_agent_metrics(agent_actions_df):
 
     return summary_df, action_metrics_df, validation
 
-def create_agent_arf_engagement_sheet(wb, summary_df, action_metrics_df):
-    """
-    Same format block as patient engagement, but counsellor-wise columns
-    and fixed ARF actions: Admission, Radiology, Follow Up.
-    """
-    ws = wb.create_sheet("Agent_ARF_Engagement")
-    agents = summary_df['counsellor_name'].dropna().astype(str).tolist() if not summary_df.empty else []
-    total_cols = 2 + (len(agents) * 3)
-    if total_cols < 5:
-        total_cols = 5
+def build_level_arf_metrics(agent_actions_df):
+    action_order = ['Radiology_Test', 'Lab_Test']
+    empty_action_metrics = {
+        action: {
+            'outreach': 0,
+            'connected': 0,
+            'connected_pct': 0,
+            'not_connected': 0,
+            'not_connected_pct': 0,
+            'completed': 0,
+            'bookings': 0,
+            'care_impact_rate': 0,
+            'follow_up': 0,
+            'not_interested': 0,
+        }
+        for action in action_order
+    }
+    if agent_actions_df.empty:
+        return {
+            'outreach': 0,
+            'connected': 0,
+            'connected_pct': 0,
+            'not_connected': 0,
+            'not_connected_pct': 0,
+            'actions': empty_action_metrics,
+        }
 
-    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
-    ws['A1'] = "Patient Engagement Performance (counsellor-wise)"
+    df = agent_actions_df.copy()
+    df['call_date'] = pd.to_datetime(df['call_date'])
+    call_level = df.sort_values(['call_history_id']).drop_duplicates(subset=['call_history_id'], keep='first')
+    latest = (
+        call_level.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
+        .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
+    )
+    outreach = int(latest['patient_id'].nunique())
+    connected = int(latest[latest['call_status'] == 'connected']['patient_id'].nunique())
+    not_connected = max(0, outreach - connected)
+
+    action_df = df[df['action_type'].notna()].copy()
+    priority_map = {'visited': 1, 'booking': 2, 'follow_up': 3, 'not_interested': 4}
+    action_metrics = empty_action_metrics.copy()
+    if not action_df.empty:
+        action_df['priority'] = action_df['call_reason'].map(priority_map).fillna(99)
+        action_df['action_name'] = action_df['action_type'].apply(_normalize_action_name_for_arf)
+
+        for action in action_order:
+            grp = action_df[action_df['action_name'] == action].copy()
+            if grp.empty:
+                continue
+            priority_df = (
+                grp.sort_values(['patient_id', 'call_date', 'priority', 'call_history_id'], ascending=[True, True, True, False])
+                .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
+            )
+            latest_action = (
+                grp.sort_values(['patient_id', 'call_date', 'call_history_id'], ascending=[True, True, False])
+                .drop_duplicates(subset=['patient_id', 'call_date'], keep='first')
+            )
+            a_outreach = int(priority_df['patient_id'].nunique())
+            a_connected = int(latest_action[latest_action['call_status'] == 'connected']['patient_id'].nunique())
+            a_not_connected = max(0, a_outreach - a_connected)
+            completed = int(priority_df[priority_df['call_reason'] == 'visited']['patient_id'].nunique())
+            bookings = int(priority_df[priority_df['call_reason'] == 'booking']['patient_id'].nunique())
+            follow_up = int(priority_df[priority_df['call_reason'] == 'follow_up']['patient_id'].nunique())
+            not_interested = int(priority_df[priority_df['call_reason'] == 'not_interested']['patient_id'].nunique())
+            action_metrics[action] = {
+                'outreach': a_outreach,
+                'connected': a_connected,
+                'connected_pct': _safe_pct(a_connected, a_outreach),
+                'not_connected': a_not_connected,
+                'not_connected_pct': _safe_pct(a_not_connected, a_outreach),
+                'completed': completed,
+                'bookings': bookings,
+                'care_impact_rate': _safe_pct(completed + bookings, a_connected),
+                'follow_up': follow_up,
+                'not_interested': not_interested,
+            }
+
+    return {
+        'outreach': outreach,
+        'connected': connected,
+        'connected_pct': _safe_pct(connected, outreach),
+        'not_connected': not_connected,
+        'not_connected_pct': _safe_pct(not_connected, outreach),
+        'actions': action_metrics,
+    }
+
+
+def create_agent_arf_engagement_sheet(wb, level_metrics, level_label, end_date):
+    ws = wb.create_sheet(f'Agent_ARF_Engagement_{level_label}')
+    action_order = ['Radiology_Test', 'Lab_Test']
+
+    ws.merge_cells('A1:D1')
+    ws['A1'] = f"Patient Engagement Performance ({end_date.strftime('%d %b')}) - {level_label}"
     apply_cell_style(ws['A1'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
 
-    if not agents:
-        ws['A3'] = 'No counsellor data found.'
-        apply_cell_style(ws['A3'], align_h='left')
-        set_column_width(ws, 1, 60)
-        return
+    top_rows = [
+        (2, 'Unique Patient Outreach', level_metrics['outreach'], None),
+        (3, 'Total Patient Educated (Connected)', f"{level_metrics['connected']} ({level_metrics['connected_pct']}%)", COLORS['light_blue_2']),
+        (4, 'Not Connected', f"{level_metrics['not_connected']} ({level_metrics['not_connected_pct']}%)", COLORS['peach']),
+    ]
+    for row, label, value, color in top_rows:
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+        ws.merge_cells(start_row=row, start_column=3, end_row=row, end_column=4)
+        ws.cell(row=row, column=1, value=label)
+        ws.cell(row=row, column=3, value=value)
+        apply_cell_style(ws.cell(row=row, column=1), bg_color=color, bold=True, align_h='center')
+        apply_cell_style(ws.cell(row=row, column=2), bg_color=color)
+        apply_cell_style(ws.cell(row=row, column=3), bg_color=color, bold=True, align_h='center')
+        apply_cell_style(ws.cell(row=row, column=4), bg_color=color)
 
-    action_order = ['Admission', 'Radiology', 'Follow Up']
-    summary_by_agent = {}
-    for _, row in summary_df.iterrows():
-        name = str(row['counsellor_name'])
-        summary_by_agent[name] = {
-            'attempts': int(row['attempts']),
-            'connected': int(row['connected']),
-            'connected_pct': int(row['connected_pct']),
-            'not_connected': int(row['not_connected']),
-            'not_connected_pct': int(row['not_connected_pct']),
-        }
+    ws.merge_cells('A5:B5')
+    ws['A5'] = 'Action Type'
+    apply_cell_style(ws['A5'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
+    apply_cell_style(ws['B5'], bg_color=COLORS['dark_blue'])
+    for col, action in enumerate(action_order, start=3):
+        ws.cell(row=5, column=col, value=action)
+        apply_cell_style(ws.cell(row=5, column=col), bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
 
-    action_by_agent = {agent: {a: {
-        'outreach': 0, 'connected': 0, 'connected_pct': 0, 'not_connected': 0,
-        'not_connected_pct': 0, 'completed': 0, 'bookings': 0, 'care_impact_rate': 0,
-        'follow_up': 0, 'not_interested': 0
-    } for a in action_order} for agent in agents}
-    for _, row in action_metrics_df.iterrows():
-        agent = str(row['counsellor_name'])
-        action = _normalize_action_name_for_arf(row['action_name'])
-        if agent not in action_by_agent or action not in action_by_agent[agent]:
-            continue
-        action_by_agent[agent][action] = {
-            'outreach': int(row['outreach']),
-            'connected': int(row['connected']),
-            'connected_pct': int(row['connected_pct']),
-            'not_connected': int(row['not_connected']),
-            'not_connected_pct': int(row['not_connected_pct']),
-            'completed': int(row['completed']),
-            'bookings': int(row['bookings']),
-            'care_impact_rate': int(row['care_impact_rate']),
-            'follow_up': int(row['follow_up']),
-            'not_interested': int(row['not_interested']),
-        }
+    section_rows = [
+        (6, 'Unique Patients Outreached', 'outreach', None, False),
+        (7, 'Unique Patients Educated (Connected)', 'connected', COLORS['light_blue_2'], True),
+        (8, 'Not Connected', 'not_connected', COLORS['peach'], True),
+    ]
+    for row, label, key, color, with_pct in section_rows:
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+        ws.cell(row=row, column=1, value=label)
+        apply_cell_style(ws.cell(row=row, column=1), bg_color=color, bold=False, align_h='center')
+        apply_cell_style(ws.cell(row=row, column=2), bg_color=color)
+        for col, action in enumerate(action_order, start=3):
+            metric = level_metrics['actions'][action]
+            value = metric[key]
+            display = f"{value} ({metric['connected_pct' if key == 'connected' else 'not_connected_pct']}%)" if with_pct else value
+            ws.cell(row=row, column=col, value=display)
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=color, bold=False, align_h='center')
 
-    row = 2
-    ws['A2'] = 'Counsellor'
-    apply_cell_style(ws['A2'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
-    col = 2
-    for agent in agents:
-        ws.merge_cells(start_row=2, start_column=col, end_row=2, end_column=col + 2)
-        ws.cell(row=2, column=col, value=agent)
-        apply_cell_style(ws.cell(row=2, column=col), bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
-        apply_cell_style(ws.cell(row=2, column=col + 1), bg_color=COLORS['dark_blue'])
-        apply_cell_style(ws.cell(row=2, column=col + 2), bg_color=COLORS['dark_blue'])
-        col += 3
+    connected_rows = [
+        (9, 'Completed', 'completed', COLORS['light_green'], COLORS['black'], False),
+        (10, 'Bookings', 'bookings', COLORS['light_green'], COLORS['black'], False),
+        (11, 'Care Impact\nRate', 'care_impact_rate', COLORS['green'], COLORS['white'], True),
+        (12, 'Follow Up', 'follow_up', COLORS['light_blue'], COLORS['black'], False),
+        (13, 'Not Interested', 'not_interested', COLORS['red'], COLORS['white'], False),
+    ]
+    for row, label, key, color, font_color, is_pct in connected_rows:
+        ws.cell(row=row, column=2, value=label)
+        apply_cell_style(ws.cell(row=row, column=2), bg_color=color, font_color=font_color, bold=True, align_h='center')
+        for col, action in enumerate(action_order, start=3):
+            value = level_metrics['actions'][action][key]
+            ws.cell(row=row, column=col, value=f'{value}%' if is_pct else value)
+            apply_cell_style(ws.cell(row=row, column=col), bg_color=color, font_color=font_color, bold=is_pct, align_h='center')
 
-    ws['A3'] = 'Unique Patients Outreached'
-    apply_cell_style(ws['A3'], align_h='center', bold=True)
-    col = 2
-    for agent in agents:
-        ws.merge_cells(start_row=3, start_column=col, end_row=3, end_column=col + 2)
-        ws.cell(row=3, column=col, value=summary_by_agent[agent]['attempts'])
-        apply_cell_style(ws.cell(row=3, column=col), align_h='center', bold=True)
-        apply_cell_style(ws.cell(row=3, column=col + 1))
-        apply_cell_style(ws.cell(row=3, column=col + 2))
-        col += 3
+    ws.merge_cells(start_row=9, start_column=1, end_row=13, end_column=1)
+    ws.cell(row=9, column=1, value='Connected\nOpportunities')
+    apply_cell_style(ws.cell(row=9, column=1), bold=True, align_h='center', align_v='center')
 
-    ws['A4'] = 'Unique Patients Educated\n(Connected)'
-    apply_cell_style(ws['A4'], bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
-    col = 2
-    for agent in agents:
-        ws.merge_cells(start_row=4, start_column=col, end_row=4, end_column=col + 2)
-        value = summary_by_agent[agent]
-        ws.cell(row=4, column=col, value=f"{value['connected']} ({value['connected_pct']}%)")
-        apply_cell_style(ws.cell(row=4, column=col), bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
-        apply_cell_style(ws.cell(row=4, column=col + 1), bg_color=COLORS['light_blue_2'])
-        apply_cell_style(ws.cell(row=4, column=col + 2), bg_color=COLORS['light_blue_2'])
-        col += 3
-
-    ws['A5'] = 'Not Connected'
-    apply_cell_style(ws['A5'], bg_color=COLORS['peach'], align_h='center', bold=True)
-    col = 2
-    for agent in agents:
-        ws.merge_cells(start_row=5, start_column=col, end_row=5, end_column=col + 2)
-        value = summary_by_agent[agent]
-        ws.cell(row=5, column=col, value=f"{value['not_connected']} ({value['not_connected_pct']}%)")
-        apply_cell_style(ws.cell(row=5, column=col), bg_color=COLORS['peach'], align_h='center', bold=True)
-        apply_cell_style(ws.cell(row=5, column=col + 1), bg_color=COLORS['peach'])
-        apply_cell_style(ws.cell(row=5, column=col + 2), bg_color=COLORS['peach'])
-        col += 3
-
-    ws['A6'] = 'Action Type'
-    apply_cell_style(ws['A6'], bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
-    col = 2
-    for _ in agents:
-        for action in action_order:
-            ws.cell(row=6, column=col, value=action)
-            apply_cell_style(ws.cell(row=6, column=col), bg_color=COLORS['dark_blue'], font_color=COLORS['white'], bold=True, align_h='center')
-            col += 1
-
-    ws['A7'] = 'Unique Patients Outreached\nby Actionable'
-    apply_cell_style(ws['A7'], align_h='center', bold=True)
-    col = 2
-    for agent in agents:
-        for action in action_order:
-            ws.cell(row=7, column=col, value=action_by_agent[agent][action]['outreach'])
-            apply_cell_style(ws.cell(row=7, column=col), align_h='center', bold=True)
-            col += 1
-
-    ws['A8'] = 'Unique Patients Educated\n(Connected)\nby Actionable'
-    apply_cell_style(ws['A8'], bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
-    col = 2
-    for agent in agents:
-        for action in action_order:
-            m = action_by_agent[agent][action]
-            ws.cell(row=8, column=col, value=f"{m['connected']} ({m['connected_pct']}%)")
-            apply_cell_style(ws.cell(row=8, column=col), bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
-            col += 1
-
-    ws['A9'] = 'Not Connected'
-    apply_cell_style(ws['A9'], bg_color=COLORS['peach'], align_h='center', bold=True)
-    col = 2
-    for agent in agents:
-        for action in action_order:
-            m = action_by_agent[agent][action]
-            ws.cell(row=9, column=col, value=f"{m['not_connected']} ({m['not_connected_pct']}%)")
-            apply_cell_style(ws.cell(row=9, column=col), bg_color=COLORS['peach'], align_h='center', bold=True)
-            col += 1
-
-    ws['A10'] = 'Connected\nOpportunities'
-    apply_cell_style(ws['A10'], align_h='center', align_v='center', bold=True)
-    ws['B10'] = 'Completed'
-    apply_cell_style(ws['B10'], bg_color=COLORS['light_green'], align_h='center', bold=True)
-    ws['B11'] = 'Bookings'
-    apply_cell_style(ws['B11'], bg_color=COLORS['light_green'], align_h='center', bold=True)
-    ws['B12'] = 'Care Impact Rate'
-    apply_cell_style(ws['B12'], bg_color=COLORS['green'], font_color=COLORS['white'], align_h='center', bold=True)
-    ws['B13'] = 'Follow Up'
-    apply_cell_style(ws['B13'], bg_color=COLORS['light_blue_2'], align_h='center', bold=True)
-    ws['B14'] = 'Not Interested'
-    apply_cell_style(ws['B14'], bg_color=COLORS['red'], font_color=COLORS['white'], align_h='center', bold=True)
-
-    for r, key, color, is_pct, font_color in [
-        (10, 'completed', COLORS['light_green'], False, COLORS['black']),
-        (11, 'bookings', COLORS['light_green'], False, COLORS['black']),
-        (12, 'care_impact_rate', COLORS['green'], True, COLORS['white']),
-        (13, 'follow_up', COLORS['light_blue_2'], False, COLORS['black']),
-        (14, 'not_interested', COLORS['red'], False, COLORS['white'])
-    ]:
-        col = 3
-        for agent in agents:
-            for action in action_order:
-                value = action_by_agent[agent][action][key]
-                ws.cell(row=r, column=col, value=f"{value}%" if is_pct else value)
-                apply_cell_style(ws.cell(row=r, column=col), bg_color=color, font_color=font_color, align_h='center', bold=is_pct)
-                col += 1
-
-    ws.merge_cells(start_row=10, start_column=1, end_row=14, end_column=1)
-    apply_cell_style(ws['A10'], align_h='center', align_v='center', bold=True)
-
-    ws.column_dimensions['A'].width = 30
-    ws.column_dimensions['B'].width = 18
-    for c in range(2, total_cols + 1):
-        ws.column_dimensions[get_column_letter(c)].width = 14
+    for col, width in {'A': 22, 'B': 28, 'C': 18, 'D': 18}.items():
+        ws.column_dimensions[col].width = width
 
 def calculate_week_on_week_avg(df):
     """
@@ -815,12 +800,13 @@ def main():
             validation,
             expected_total_attempts=int(df['attempt_count'].sum())
         )
-        print("  [6/6] Creating Agent ARF Engagement sheet...")
-        create_agent_arf_engagement_sheet(
-            wb,
-            agent_summary_df,
-            agent_action_metrics_df
-        )
+        print("  [6/6] Creating Agent ARF Engagement sheets...")
+        agent_actions_l2 = agent_actions_df[agent_actions_df['created_by_id'].astype(str).isin(L2_USER_IDS)].copy()
+        agent_actions_l1 = agent_actions_df[~agent_actions_df['created_by_id'].astype(str).isin(L2_USER_IDS)].copy()
+        level_metrics_l2 = build_level_arf_metrics(agent_actions_l2)
+        level_metrics_l1 = build_level_arf_metrics(agent_actions_l1)
+        create_agent_arf_engagement_sheet(wb, level_metrics_l2, 'L2', end_date)
+        create_agent_arf_engagement_sheet(wb, level_metrics_l1, 'L1', end_date)
         
         # Display week-on-week summary in console BEFORE saving
         print("\n" + "=" * 100)
