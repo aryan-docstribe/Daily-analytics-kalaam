@@ -154,7 +154,12 @@ def fetch_uploader_breakup(conn, start_date, end_date, center_name):
         pv.workflow_id AS visit_workflow_id,
         w.workflow_code AS visit_workflow_code,
         (p.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata') AS created_at_ist,
-        p.created_at AS created_at_utc
+        p.created_at AS created_at_utc,
+        EXISTS (
+            SELECT 1 FROM public.visits_actions va
+            WHERE va.visit_id = pv.id
+              AND va.action_type = 'obstetrics'
+        ) AS has_obstetrics_action
     FROM public.prescriptions p
     LEFT JOIN public.patient_visits pv
         ON p.id = pv.prescription_id
@@ -760,58 +765,89 @@ def create_opportunities_captured_sheet(wb, end_date, detail_rows, uploader_rows
     ws.column_dimensions["F"].width = 14
 
 
-def create_daily_upload_trend_sheet(wb, start_date, end_date, uploader_rows):
+def create_daily_upload_trend_sheet(wb, start_date, end_date, uploader_rows, conn, center_name):
     ws = wb.create_sheet("Daily Upload Trend")
-    ws.merge_cells("A1:D1")
+    ws.merge_cells("A1:E1")
     ws["A1"] = f"Prescription Upload Trend (Day-wise) - {start_date.strftime('%d %b')} to {end_date.strftime('%d %b')}"
-    style_cell(ws["A1"], fill=COLORS["dark_blue"], bold=True, font_color=COLORS["white"])
-    style_cell(ws["B1"], fill=COLORS["dark_blue"], bold=True, font_color=COLORS["white"])
-    style_cell(ws["C1"], fill=COLORS["dark_blue"], bold=True, font_color=COLORS["white"])
-    style_cell(ws["D1"], fill=COLORS["dark_blue"], bold=True, font_color=COLORS["white"])
+    for col_letter in ["A", "B", "C", "D", "E"]:
+        style_cell(ws[f"{col_letter}1"], fill=COLORS["dark_blue"], bold=True, font_color=COLORS["white"])
 
-    headers = ["Date", "Obs Prescription Count", "Gynae Prescription Count", "Total Prescriptions"]
+    headers = ["Date", "Obs Prescription Count", "Gynae Prescription Count", "Pediatrics Prescription Count", "Total Prescriptions"]
     for i, h in enumerate(headers, 1):
         ws.cell(row=2, column=i, value=h)
         style_cell(ws.cell(row=2, column=i), fill=COLORS["header_blue"], bold=True)
 
-    # Day-wise unique prescription counts using upload workflow_code from prescriptions.form_data.
-    # Mapping per requirement:
-    # - upload_gynae_obs_workflow -> Obs
-    # - upload_prescription_workflow -> Gynae
-    day_map = defaultdict(lambda: {"obs": set(), "gynae": set()})
-    for row in uploader_rows:
-        prescription_id = row[0]
-        workflow_code = str(row[10] or "").strip().lower()
-        created_at_ist = row[15]
-        if not created_at_ist:
-            continue
-        day_key = created_at_ist.date()
+    start_ts = f"{start_date.strftime('%Y-%m-%d')} 00:00:00"
+    end_ts = f"{(end_date + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00:00"
 
-        if workflow_code == "upload_gynae_obs_workflow":
-            day_map[day_key]["obs"].add(prescription_id)
-        elif workflow_code == "upload_prescription_workflow":
-            day_map[day_key]["gynae"].add(prescription_id)
+    # Single query: total, obs, gynae, pediatrics counts per day
+    # Uses prescriptions table as base (same as daily_analytics prescription trend)
+    # Obs/Gynae: gynae workflow with/without obstetrics action
+    # Pediatrics: pediatric workflow
+    trend_query = """
+        SELECT
+            DATE(p.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata') AS prescription_date,
+            COUNT(DISTINCT p.id) AS total_count,
+            COUNT(DISTINCT p.id) FILTER (
+                WHERE pv.workflow_id = '2254e0f4-f5b5-43fd-aeec-60edfd145e78'
+                  AND EXISTS (
+                      SELECT 1 FROM public.visits_actions va
+                      WHERE va.visit_id = pv.id
+                        AND va.action_type = 'obstetrics'
+                  )
+            ) AS obs_count,
+            COUNT(DISTINCT p.id) FILTER (
+                WHERE pv.workflow_id = '2254e0f4-f5b5-43fd-aeec-60edfd145e78'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM public.visits_actions va
+                      WHERE va.visit_id = pv.id
+                        AND va.action_type = 'obstetrics'
+                  )
+            ) AS gynae_count,
+            COUNT(DISTINCT p.id) FILTER (
+                WHERE pv.workflow_id = 'afb63524-887b-4386-b701-11116668a4b2'
+            ) AS pediatrics_count
+        FROM public.prescriptions p
+        LEFT JOIN public.patient_visits pv
+            ON p.id = pv.prescription_id
+        LEFT JOIN public.centers c
+            ON c.id = p.center_id
+        WHERE p.created_at >= (TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC')
+          AND p.created_at <  (TIMESTAMP %s AT TIME ZONE 'Asia/Kolkata' AT TIME ZONE 'UTC')
+          AND (%s IS NULL OR c.name = %s)
+        GROUP BY DATE(p.created_at AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata')
+        ORDER BY prescription_date ASC;
+    """
+    daily_data = {}
+    with conn.cursor() as cur:
+        cur.execute(trend_query, (start_ts, end_ts, center_name, center_name))
+        for r in cur.fetchall():
+            daily_data[r[0]] = {"total": r[1], "obs": r[2], "gynae": r[3], "pediatrics": r[4]}
 
     row = 3
     current = start_date
     while current <= end_date:
-        obs_count = len(day_map[current]["obs"])
-        gynae_count = len(day_map[current]["gynae"])
+        day = daily_data.get(current, {})
+        obs_count = day.get("obs", 0)
+        gynae_count = day.get("gynae", 0)
+        pediatrics_count = day.get("pediatrics", 0)
+        total_count = day.get("total", 0)
 
         ws.cell(row=row, column=1, value=current.strftime("%d-%m-%Y"))
         ws.cell(row=row, column=2, value=obs_count)
-        total_count = obs_count + gynae_count
         ws.cell(row=row, column=3, value=gynae_count)
-        ws.cell(row=row, column=4, value=total_count)
-        for col in range(1, 5):
+        ws.cell(row=row, column=4, value=pediatrics_count)
+        ws.cell(row=row, column=5, value=total_count)
+        for col in range(1, 6):
             style_cell(ws.cell(row=row, column=col), fill=COLORS["gray"])
         row += 1
         current += timedelta(days=1)
 
     ws.column_dimensions["A"].width = 16
     ws.column_dimensions["B"].width = 24
-    ws.column_dimensions["C"].width = 24
-    ws.column_dimensions["D"].width = 20
+    ws.column_dimensions["C"].width = 26
+    ws.column_dimensions["D"].width = 28
+    ws.column_dimensions["E"].width = 20
 def main():
     start_date, end_date, center_name = ask_inputs()
     conn = get_db_connection()
@@ -826,7 +862,11 @@ def main():
     create_opportunities_sheet(wb, end_date, detail_rows, uploader_rows)
     create_opportunities_captured_sheet(wb, end_date, detail_rows, uploader_rows)
     create_agent_wise_sheet(wb, end_date, uploader_rows)
-    create_daily_upload_trend_sheet(wb, start_date, end_date, uploader_rows)
+    conn = get_db_connection()
+    try:
+        create_daily_upload_trend_sheet(wb, start_date, end_date, uploader_rows, conn, center_name)
+    finally:
+        conn.close()
 
     out = f"Uploader_Department_Opportunities_{start_date.strftime('%d-%m-%Y')}_to_{end_date.strftime('%d-%m-%Y')}.xlsx"
     wb.save(out)

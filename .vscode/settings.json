@@ -1,3 +1,14 @@
 {
-    "chatgpt.openOnStartup": true
+    "chatgpt.openOnStartup": true,
+    "python.defaultInterpreterPath": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+    "python.terminal.activateEnvironment": true,
+    "python.envFile": "${workspaceFolder}\\.env",
+    "python.analysis.exclude": [
+        "**/__pycache__",
+        "**/.venv",
+        "**/reports"
+    ],
+    "files.exclude": {
+        "**/__pycache__": true
+    }
 }

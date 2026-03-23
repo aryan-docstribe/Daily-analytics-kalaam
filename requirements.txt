@@ -1,0 +1,8 @@
+pandas
+psycopg2-binary
+python-dotenv
+openpyxl
+tabulate
+requests
+twilio
+excel2img
